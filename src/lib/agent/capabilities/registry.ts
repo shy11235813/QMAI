@@ -1,8 +1,8 @@
 import type { UserSkill } from "@/lib/novel/skill-library"
 import type { AiCapability, CapabilityIntent, CapabilityKind, CapabilityPermission } from "./types"
-import type { LegacyAiWorkflowMode } from "../workflow-mode"
+import type { AiWorkflowMode } from "../workflow-mode"
 
-const ALL_MODES: LegacyAiWorkflowMode[] = ["fast", "standard", "strict"]
+const ALL_MODES: AiWorkflowMode[] = ["fast", "standard", "strict"]
 
 const WRITING_INTENTS: CapabilityIntent[] = [
   "write_chapter",
@@ -48,13 +48,14 @@ const TOOL_LABELS: Record<string, string> = {
   apply_skill: "Apply Skill",
   web_search: "External Search",
   read_web_page: "Read Web Page",
+  summarize_search_results: "Summarize Search Results",
   route_task: "Route Task",
   load_context: "Load Context",
   trim_context: "Trim Context",
   run_chapter_workflow: "Chapter Workflow",
 }
 
-export interface BuildAvailableCapabilitiesOptions {
+interface BuildAvailableCapabilitiesOptions {
   toolNames?: string[]
   selectedSkills?: UserSkill[]
   mcpCapabilities?: AiCapability[]
@@ -85,8 +86,12 @@ export function buildUserSkillCapabilities(skills: UserSkill[]): AiCapability[] 
   }))
 }
 
+function isWebSearchTool(toolName: string): boolean {
+  return toolName === "web_search" || toolName === "read_web_page" || toolName === "summarize_search_results"
+}
+
 function createToolCapability(toolName: string): AiCapability {
-  const kind: CapabilityKind = toolName === "web_search" || toolName === "read_web_page"
+  const kind: CapabilityKind = isWebSearchTool(toolName)
     ? "web_search"
     : "built_in_tool"
   const permission: CapabilityPermission = toolName.startsWith("write_") ? "confirm" : "auto"
@@ -104,7 +109,7 @@ function createToolCapability(toolName: string): AiCapability {
 }
 
 function toolIntents(toolName: string): CapabilityIntent[] {
-  if (toolName === "web_search" || toolName === "read_web_page") {
+  if (isWebSearchTool(toolName)) {
     return ["external_search", ...QUERY_INTENTS, "general"]
   }
   if (toolName === "write_chapter") return WRITING_INTENTS

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { BookAnalysisInputDialog } from "./book-analysis-input-dialog"
-import { BookAnalysisImportTaskPanel } from "./book-analysis-import-task-panel"
 import { BookAnalysisLibraryLayout } from "./book-analysis-library-layout"
 import { BookAnalysisResultViewer } from "./book-analysis-result-viewer"
 import { ChapterSelectionPanel } from "./chapter-selection-panel"
@@ -11,6 +10,7 @@ import { useBookAnalysisPipelineStore } from "@/stores/book-analysis-pipeline-st
 import { useWikiStore } from "@/stores/wiki-store"
 import { resolveDefaultModel } from "@/lib/novel/model-resolver"
 import { streamChat, type ChatMessage } from "@/lib/llm-client"
+import { yieldToBrowserFrame } from "@/lib/novel/yield-to-browser"
 import {
   toBookAnalysisResult,
   type BookAnalysisLibraryState,
@@ -20,6 +20,7 @@ import { toast } from "@/lib/toast"
 import { BookOpen, Check, Loader2, Plus, X } from "lucide-react"
 import type {
   AnalysisDepth,
+  ExtractedCharacter,
   SixDimensionProgressItem,
   SixDimensionStatus,
   RecognizedCharacter,
@@ -36,14 +37,26 @@ import {
 import { loadPlotFrameworkLibrary, upsertPlotFramework } from "@/lib/novel/plot-framework-library"
 import type { PlotFramework } from "@/lib/novel/plot-framework"
 import type { BatchImportCandidate } from "@/lib/novel/book-analysis/batch-import-types"
-import type { AnalysisSkill } from "@/lib/novel/book-analysis/analysis-pipeline-types"
-import type { AnalysisChapterRange } from "@/lib/novel/book-analysis/analysis-pipeline-types"
+import {
+  analysisProgressKey,
+  type AnalysisChapterRange,
+  type AnalysisSkill,
+} from "@/lib/novel/book-analysis/analysis-pipeline-types"
 import { loadChapterList } from "@/lib/novel/book-analysis/analysis-engine"
 import { BookAnalysisRunDialog } from "./book-analysis-run-dialog"
 import { BookAnalysisCharacterSkillDialog } from "./book-analysis-character-skill-dialog"
+import { CharacterSelectionPanel } from "./character-selection-panel"
 import { OutlineCreatorDialog } from "./outline-editor"
 import { generateSkillsForCharacters } from "@/lib/novel/book-analysis/skill-generator"
-import { selectCharacterCandidates } from "@/lib/novel/book-analysis/character-candidate-selection"
+import {
+  recognizedCharacterToExtracted,
+  selectCharacterCandidates,
+} from "@/lib/novel/book-analysis/character-candidate-selection"
+import { analysisTabForSkills, type BookAnalysisModuleTab } from "./book-analysis-module-view"
+import { readFile, fileExists, deleteFile } from "@/commands/fs"
+import { joinPath } from "@/lib/path-utils"
+import { saveRecognizedCharacters } from "@/lib/novel/book-analysis/recognized-character-store"
+import { deleteStoryMapHistory } from "@/lib/novel/book-analysis/story-map-history"
 
 interface StoryFrameworkSelectionData {
   book: BookAnalysisLibraryBook
@@ -100,8 +113,19 @@ export function BookAnalysisView() {
   } | null>(null)
   const [characterSkillDialogOpen, setCharacterSkillDialogOpen] = useState(false)
   const [characterSkillGenerating, setCharacterSkillGenerating] = useState(false)
+  const [pipelineCharacterPicker, setPipelineCharacterPicker] = useState<{
+    taskId: string
+    selectedIds: string[]
+  } | null>(null)
+  const [pipelineCharacterConfirming, setPipelineCharacterConfirming] = useState(false)
+  // fix/view-result-routing：任务完成「查看结果」路由到对应 Skill 页签（受控页签）
+  const [moduleActiveTab, setModuleActiveTab] = useState<BookAnalysisModuleTab>("characters")
+  // fix/view-result-routing：故事任务完成后递增，触发故事页签重新读取历史导图
+  const [storyMapRefreshKey, setStoryMapRefreshKey] = useState(0)
 
   const currentProject = useWikiStore((s) => s.project)
+  const setActiveView = useWikiStore((s) => s.setActiveView)
+  const setSelectedFile = useWikiStore((s) => s.setSelectedFile)
   const storeSelectedBookId = useBookAnalysisStore((s) => s.selectedLibraryBookId)
   const sidebarRefreshCounter = useBookAnalysisStore((s) => s.sidebarRefreshCounter)
   const pendingRecognitionTaskId = useBookAnalysisStore((s) => s.pendingRecognitionTaskId)
@@ -113,32 +137,28 @@ export function BookAnalysisView() {
   const setShowResultViewer = useBookAnalysisStore((s) => s.setShowResultViewer)
   const importBatches = useBookAnalysisImportStore((s) => s.batches)
   const importTasks = useBookAnalysisImportStore((s) => s.tasks)
-  const importPanelCollapsed = useBookAnalysisImportStore((s) => s.panelCollapsed)
   const importRevision = useBookAnalysisImportStore((s) => s.revision)
   const initializeImportProject = useBookAnalysisImportStore((s) => s.initializeProject)
   const createImportBatch = useBookAnalysisImportStore((s) => s.createBatch)
-  const continueImportTask = useBookAnalysisImportStore((s) => s.continueTask)
-  const regenerateImportTask = useBookAnalysisImportStore((s) => s.regenerateTask)
-  const cancelImportTask = useBookAnalysisImportStore((s) => s.cancelTask)
-  const cancelAllQueuedImportTasks = useBookAnalysisImportStore((s) => s.cancelAllQueued)
-  const deleteFailedImportTask = useBookAnalysisImportStore((s) => s.deleteFailedTask)
-  const renameCompletedImportTask = useBookAnalysisImportStore((s) => s.renameCompletedTask)
-  const setImportPanelCollapsed = useBookAnalysisImportStore((s) => s.setPanelCollapsed)
-  const disposeImportStore = useBookAnalysisImportStore((s) => s.dispose)
   const pipelineTasks = useBookAnalysisPipelineStore((s) => s.tasks)
   const pipelineChunks = useBookAnalysisPipelineStore((s) => s.chunks)
+  const pipelineProgresses = useBookAnalysisPipelineStore((s) => s.progresses)
   const initializePipelineProject = useBookAnalysisPipelineStore((s) => s.initializeProject)
   const createAwaitingRangeTask = useBookAnalysisPipelineStore((s) => s.createAwaitingRangeTask)
   const configureTaskRange = useBookAnalysisPipelineStore((s) => s.configureTaskRange)
+  const setTaskRecognizedCharacters = useBookAnalysisPipelineStore((s) => s.setTaskRecognizedCharacters)
+  const failPipelineTask = useBookAnalysisPipelineStore((s) => s.failTask)
+  const confirmCharacterSelection = useBookAnalysisPipelineStore((s) => s.confirmCharacterSelection)
+  const setRuntimeProgress = useBookAnalysisPipelineStore((s) => s.setRuntimeProgress)
   const startPipelineTask = useBookAnalysisPipelineStore((s) => s.startTask)
   const pausePipelineTask = useBookAnalysisPipelineStore((s) => s.pauseTask)
   const continuePipelineTask = useBookAnalysisPipelineStore((s) => s.continueTask)
   const retryPipelineChunk = useBookAnalysisPipelineStore((s) => s.retryFailedChunk)
   const cancelPipelineTask = useBookAnalysisPipelineStore((s) => s.cancelTask)
-  const disposePipeline = useBookAnalysisPipelineStore((s) => s.dispose)
   const importRevisionBaselineRef = useRef({ projectPath: currentProject?.path ?? null, revision: importRevision })
   const importInitializationSequenceRef = useRef(0)
   const importInitializationTokenRef = useRef<{ sequence: number; projectPath: string } | null>(null)
+  const notifiedPipelineTaskIdsRef = useRef<Set<string>>(new Set())
 
   // 角色识别 LLM 配置（feature/llm-character-recognizer）
   const baseLlmConfig = useWikiStore((s) => s.llmConfig)
@@ -187,6 +207,8 @@ export function BookAnalysisView() {
     handleLibraryToggleStyle,
     handleLibraryAddSkillsToSoul,
     handleLibraryDeleteBook,
+    handleLibraryDeleteStyle,
+    handleLibraryDeleteCharacter,
     handleLibraryReextractCharacters,
   } = useLibraryOperations({
     currentProjectPath: currentProject?.path ?? null,
@@ -195,6 +217,7 @@ export function BookAnalysisView() {
     setLibraryState,
     setSelectedBookId,
     setSelectedCharacterId,
+    selectedCharacterId,
     setChapterSelectionData,
     llmConfig,
     providerConfigs,
@@ -207,13 +230,39 @@ export function BookAnalysisView() {
 
   const handleGenerateSelectedCharacterSkills = useCallback(async (characterIds: string[]) => {
     if (!selectedLibraryBook || characterIds.length === 0) return
-    const selected = selectCharacterCandidates(selectedLibraryBook.characters).filter((character) => characterIds.includes(character.id))
-    if (selected.length === 0) return
+    // fix/generate-in-background：立即关闭弹窗，生成转入后台执行，
+    // 避免多个角色逐个 LLM 生成时长长地卡在「正在生成」弹窗里。
     setCharacterSkillGenerating(true)
+    setCharacterSkillDialogOpen(false)
     try {
+      const extractedCandidates = selectCharacterCandidates(selectedLibraryBook.characters)
+      let selected: ExtractedCharacter[]
+      if ((selectedLibraryBook.recognizedCharacters?.length ?? 0) > 0) {
+        // fix/recognized-in-dialog：弹窗展示的是「已识别角色」，按 id 选出；
+        // 优先复用该角色的深度分析结果（数据更全），没有则用识别角色兜底。
+        selected = selectedLibraryBook.recognizedCharacters
+          .filter((character) => characterIds.includes(character.id))
+          .map((recognized) =>
+            extractedCandidates.find((candidate) => candidate.name === recognized.name)
+              ?? recognizedCharacterToExtracted(recognized),
+          )
+        // 持久化为角色档案（characters/{id}.json），之后弹窗/角色面板直接可读
+        if (selected.length > 0) {
+          const { persistCharacterToDisk } = await import("@/lib/novel/book-analysis/character-disk-store")
+          for (const character of selected) {
+            await persistCharacterToDisk(selectedLibraryBook.path, character)
+          }
+        }
+      } else {
+        // 兼容旧数据：无识别记录时从深度分析角色推导
+        selected = extractedCandidates.filter((character) => characterIds.includes(character.id))
+      }
+      if (selected.length === 0) {
+        toast.info("没有匹配到可生成的角色。")
+        return
+      }
       await generateSkillsForCharacters(selected, selectedLibraryBook.metadata, selectedLibraryBook.path, llmConfig)
       await reloadLibraryState()
-      setCharacterSkillDialogOpen(false)
       toast.success(`已生成 ${selected.length} 个角色 Skill，可在角色面板中查看并加入自定义灵魂库。`)
     } catch (error) {
       toast.error(`角色 Skill 生成失败：${error instanceof Error ? error.message : String(error)}`)
@@ -253,6 +302,16 @@ export function BookAnalysisView() {
     reloadLibraryState,
   })
 
+  const handleSelectBook = useCallback((bookId: string) => {
+    const book = libraryState.books.find((item) => item.id === bookId)
+    setSelectedBookId(bookId)
+    setSelectedCharacterId(null)
+    clearRecognition()
+    const analysisStore = useBookAnalysisStore.getState()
+    analysisStore.setSelectedLibraryBookId(bookId)
+    if (book) analysisStore.setCurrentResult(toBookAnalysisResult(book))
+  }, [clearRecognition, libraryState.books])
+
   useEffect(() => {
     if (!currentProject?.path) return
 
@@ -277,12 +336,10 @@ export function BookAnalysisView() {
       if (importInitializationTokenRef.current === initializationToken) importInitializationTokenRef.current = null
     })
 
-    return () => {
-      void Promise.all([disposeImportStore(), disposePipeline()]).catch((error) => {
-        console.error("释放批量导入任务失败", error)
-      })
-    }
-  }, [currentProject?.path, initializeImportProject, disposeImportStore, initializePipelineProject, disposePipeline])
+    // 不在卸载时 dispose：调度器在后台持续运行，
+    // 切换页面再返回时通过 initializeProject 的同项目早返回保持进度不丢失。
+    // 项目切换时 initializeProject 内部会自动释放旧调度器。
+  }, [currentProject?.path, initializeImportProject, initializePipelineProject])
 
   useEffect(() => {
     if (!currentProject?.path) return
@@ -298,6 +355,62 @@ export function BookAnalysisView() {
       })
     }
   }, [createAwaitingRangeTask, currentProject?.path, importBatches, importTasks])
+
+  useEffect(() => {
+    if (!currentProject?.path) return
+    for (const task of pipelineTasks) {
+      if (task.status === "completed" && !notifiedPipelineTaskIdsRef.current.has(`${task.id}:completed`)) {
+        notifiedPipelineTaskIdsRef.current.add(`${task.id}:completed`)
+        void reloadLibraryState()
+        // 故事任务完成：递增刷新键，故事页签的历史导图自动重新读取
+        if (task.selectedSkills.includes("story")) {
+          setStoryMapRefreshKey((key) => key + 1)
+        }
+        if (task.batchId) continue
+        if (task.selectedSkills.includes("characters") && task.selectedSkills.length === 1) {
+          toast.success("角色信息已提取完成，可选择角色生成 Skill。", {
+            persistent: true,
+            action: {
+              label: "打开角色信息",
+              onClick: () => {
+                // fix/view-result-routing：定位到任务所属作品后再打开弹窗
+                if (libraryState.books.some((book) => book.id === task.bookId)) {
+                  handleSelectBook(task.bookId)
+                } else {
+                  setSelectedBookId(task.bookId)
+                }
+                setCharacterSkillDialogOpen(true)
+              },
+            },
+          })
+        } else {
+          // fix/view-result-routing：按任务技能路由到对应 Skill 页签，
+          // 直接展示角色/故事/文风的生成结果（旧版查看器不再使用）
+          const tab = analysisTabForSkills(task.selectedSkills)
+          toast.success("拆书任务已完成，结果已更新。", {
+            persistent: true,
+            action: {
+              label: "查看结果",
+              onClick: () => {
+                if (libraryState.books.some((book) => book.id === task.bookId)) {
+                  handleSelectBook(task.bookId)
+                } else {
+                  setSelectedBookId(task.bookId)
+                }
+                setModuleActiveTab(tab)
+              },
+            },
+          })
+        }
+      } else if (task.status === "failed" && !notifiedPipelineTaskIdsRef.current.has(`${task.id}:failed`)) {
+        notifiedPipelineTaskIdsRef.current.add(`${task.id}:failed`)
+        void reloadLibraryState()
+        if (!task.batchId) {
+          toast.error(`分析失败：${task.error || "未知错误"}`)
+        }
+      }
+    }
+  }, [currentProject?.path, pipelineTasks, reloadLibraryState, handleOpenCharacterSkillSelection, handleSelectBook, libraryState.books])
 
   useEffect(() => {
     const projectPath = currentProject?.path ?? null
@@ -518,6 +631,9 @@ export function BookAnalysisView() {
     .filter((task) => task.bookId === selectedLibraryBook?.id)
     .sort((left, right) => right.updatedAt - left.updatedAt)[0] ?? null
 
+  // 同书所有分析任务（含并行运行的多个）；默认聚焦最新任务，其余在「并行分析任务」区各自显示进度
+  const bookAnalysisTasks = pipelineTasks.filter((task) => task.bookId === selectedLibraryBook?.id)
+
   const openPipelineDialog = useCallback(async (skill: AnalysisSkill) => {
     if (!selectedLibraryBook) return
     const existingModule = selectedLibraryBook.analysisManifest?.modules[skill]
@@ -547,54 +663,127 @@ export function BookAnalysisView() {
     })
   }, [selectedLibraryBook, selectedPipelineTask])
 
-  const runImportTaskAction = useCallback((action: () => Promise<void>, failureMessage: string) => {
-    void action().catch((error) => {
-      console.error(failureMessage, error)
-      toast.error(`${failureMessage}：${error instanceof Error ? error.message : String(error)}`)
+  const openPipelineCharacterPicker = useCallback((taskId: string, characters: RecognizedCharacter[]) => {
+    const defaultIds = characters
+      .filter((character) => character.category === "主角" || character.category === "配角")
+      .map((character) => character.id)
+    setPipelineCharacterPicker({
+      taskId,
+      selectedIds: defaultIds.length > 0 ? defaultIds : characters.map((character) => character.id),
     })
   }, [])
 
-  const handleContinueImportTask = useCallback((taskId: string) => {
-    runImportTaskAction(() => continueImportTask(taskId), "继续导入失败")
-  }, [continueImportTask, runImportTaskAction])
+  const startPipelineWithErrorToast = useCallback((taskId: string) => {
+    void startPipelineTask(taskId).catch((error) => {
+      toast.error(`分析失败：${error instanceof Error ? error.message : String(error)}`)
+    })
+  }, [startPipelineTask])
 
-  const handleRegenerateImportTask = useCallback((taskId: string) => {
-    runImportTaskAction(() => regenerateImportTask(taskId), "重新生成失败")
-  }, [regenerateImportTask, runImportTaskAction])
-
-  const handleCancelImportTask = useCallback((taskId: string) => {
-    runImportTaskAction(() => cancelImportTask(taskId), "取消导入失败")
-  }, [cancelImportTask, runImportTaskAction])
-
-  const handleCancelAllQueuedImportTasks = useCallback((batchId: string) => {
-    runImportTaskAction(() => cancelAllQueuedImportTasks(batchId), "取消等待任务失败")
-  }, [cancelAllQueuedImportTasks, runImportTaskAction])
-
-  const handleDeleteFailedImportTask = useCallback((taskId: string) => {
-    runImportTaskAction(() => deleteFailedImportTask(taskId), "删除失败任务失败")
-  }, [deleteFailedImportTask, runImportTaskAction])
-
-  const handleRenameCompletedImportTask = useCallback((taskId: string, title: string) => {
-    runImportTaskAction(() => renameCompletedImportTask(taskId, title), "重命名作品失败")
-  }, [renameCompletedImportTask, runImportTaskAction])
-
-  const handleSelectBook = useCallback((bookId: string) => {
-    const book = libraryState.books.find((item) => item.id === bookId)
-    setSelectedBookId(bookId)
-    setSelectedCharacterId(null)
-    clearRecognition()
-    const analysisStore = useBookAnalysisStore.getState()
-    analysisStore.setSelectedLibraryBookId(bookId)
-    if (book) analysisStore.setCurrentResult(toBookAnalysisResult(book))
-  }, [clearRecognition, libraryState.books])
-
-  const handleOpenImportedBook = useCallback((bookId: string) => {
-    if (!libraryState.books.some((item) => item.id === bookId)) {
-      toast.error("未找到已导入作品，请刷新后重试。")
-      return
+  const recognizeCharactersForPipelineTask = useCallback(async (
+    taskId: string,
+    bookPath: string,
+    range: AnalysisChapterRange,
+    chapters: Awaited<ReturnType<typeof loadChapterList>>,
+  ) => {
+    const progressKey = analysisProgressKey(taskId, "characters", "recognition")
+    const reportRecognition = (progress: { stageLabel: string; percentage: number; currentItem?: string }) => {
+      setRuntimeProgress(progressKey, progress)
     }
-    handleSelectBook(bookId)
-  }, [handleSelectBook, libraryState.books])
+    toast.info("正在识别角色，完成后请勾选要深度分析的角色…")
+    reportRecognition({ stageLabel: "准备识别角色", percentage: 2 })
+    try {
+      if (!hasUsableLlm(llmConfig, providerConfigs)) {
+        throw new Error("未配置可用的模型，请先在设置中配置 LLM，再识别角色")
+      }
+      const selectedChapters = chapters
+        .filter((chapter) => chapter.order >= range.startOrder && chapter.order <= range.endOrder)
+        .sort((left, right) => left.order - right.order)
+      if (selectedChapters.length === 0) {
+        throw new Error("所选章节范围内没有可用章节")
+      }
+      const totalChapters = selectedChapters.length
+      const chapterContents: { index: number; content: string }[] = []
+      reportRecognition({
+        stageLabel: `读取章节中（0/${totalChapters}）`,
+        percentage: 5,
+        currentItem: `第 ${range.startOrder}～${range.endOrder} 章，共 ${totalChapters} 章`,
+      })
+      // 让出一帧，避免读章过快时 UI 直接跳到 AI 阶段、看不到 x/y。
+      // 窗口隐藏时 rAF 不会触发，yieldToBrowserFrame 会直接放行。
+      await yieldToBrowserFrame()
+      for (let i = 0; i < totalChapters; i++) {
+        const chapter = selectedChapters[i]
+        const chapterPath = joinPath(bookPath, "chapters", `${chapter.chapterId}.md`)
+        const raw = await readFile(chapterPath)
+        const body = raw.replace(/^---[\s\S]*?---\n/, "")
+        chapterContents.push({ index: i, content: body.slice(0, 4000) })
+        const readCount = i + 1
+        reportRecognition({
+          stageLabel: `读取章节中（${readCount}/${totalChapters}）`,
+          percentage: 5 + Math.floor((readCount / totalChapters) * 40),
+          currentItem: `第 ${chapter.order} 章 · ${chapter.title}`,
+        })
+        await yieldToBrowserFrame()
+      }
+      reportRecognition({
+        stageLabel: `正在用 AI 识别角色（已读 ${totalChapters}/${totalChapters} 章）`,
+        percentage: 55,
+        currentItem: `第 ${range.startOrder}～${range.endOrder} 章，共 ${totalChapters} 章`,
+      })
+      const { llmRecognizeCharacters } = await import(
+        "@/lib/novel/book-analysis/character-llm-recognizer"
+      )
+      const recognized = await llmRecognizeCharacters({
+        chapters: chapterContents,
+        llmConfig,
+        sourceBook: bookPath,
+      })
+      if (recognized.length === 0) {
+        throw new Error("AI 没有识别出角色，请确认所选章节包含人物，或更换模型后重试")
+      }
+      reportRecognition({
+        stageLabel: `保存识别结果（已读 ${totalChapters}/${totalChapters} 章）`,
+        percentage: 90,
+        currentItem: `${recognized.length} 个角色`,
+      })
+      await saveRecognizedCharacters(bookPath, recognized)
+      await setTaskRecognizedCharacters(taskId, recognized)
+      reportRecognition({
+        stageLabel: `识别出 ${recognized.length} 个角色（已读 ${totalChapters}/${totalChapters} 章）`,
+        percentage: 100,
+      })
+      openPipelineCharacterPicker(taskId, recognized)
+      toast.success(`识别完成：共 ${recognized.length} 个角色，请选择后开始深度分析`)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      notifiedPipelineTaskIdsRef.current.add(`${taskId}:failed`)
+      await failPipelineTask(taskId, message).catch(() => undefined)
+      toast.error(`角色识别失败：${message}`)
+    } finally {
+      setRuntimeProgress(progressKey, null)
+    }
+  }, [failPipelineTask, llmConfig, openPipelineCharacterPicker, providerConfigs, setRuntimeProgress, setTaskRecognizedCharacters])
+
+  const handleDeleteStoryMap = useCallback(async (id: string) => {
+    if (!currentProject?.path || !selectedLibraryBook) return
+    try {
+      if (id === "legacy") {
+        // 旧格式：仅根目录 story-map.{json,html}，直接删除这两份引用文件
+        for (const name of ["story-map.json", "story-map.html"]) {
+          const target = joinPath(selectedLibraryBook.path, name)
+          if (await fileExists(target)) await deleteFile(target)
+        }
+      } else {
+        await deleteStoryMapHistory(selectedLibraryBook.path, id)
+      }
+      useBookAnalysisStore.getState().triggerSidebarRefresh()
+      toast.success("已删除该故事导图。")
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.error("[删除故事导图失败]", msg)
+      toast.error(`删除故事导图失败：${msg}`)
+    }
+  }, [currentProject?.path, selectedLibraryBook])
 
   const libraryLayout = (
     <>
@@ -607,46 +796,71 @@ export function BookAnalysisView() {
       extractingStoryFramework={storyFrameworkExtracting}
       addingToSoul={addingToSoul}
       storyFrameworks={storyFrameworks}
-      importTaskPanel={
-        <BookAnalysisImportTaskPanel
-          batches={importBatches}
-          tasks={importTasks}
-          collapsed={importPanelCollapsed}
-          onCollapsedChange={setImportPanelCollapsed}
-          onContinue={handleContinueImportTask}
-          onRegenerate={handleRegenerateImportTask}
-          onCancel={handleCancelImportTask}
-          onCancelAllQueued={handleCancelAllQueuedImportTasks}
-          onDeleteFailed={handleDeleteFailedImportTask}
-          onRenameCompleted={handleRenameCompletedImportTask}
-          onOpenBook={handleOpenImportedBook}
-        />
-      }
       analysisTask={selectedPipelineTask}
-      analysisChunks={pipelineChunks.filter((chunk) => chunk.taskId === selectedPipelineTask?.id)}
+      analysisChunks={pipelineChunks}
+      analysisProgresses={pipelineProgresses}
+      analysisTasks={bookAnalysisTasks}
+      analysisActiveTab={moduleActiveTab}
+      onAnalysisActiveTabChange={setModuleActiveTab}
+      storyMapRefreshKey={storyMapRefreshKey}
+      onDeleteCharacter={handleLibraryDeleteCharacter}
+      onDeleteStyle={handleLibraryDeleteStyle}
+      onDeleteStoryMap={handleDeleteStoryMap}
+      onParallelPauseTask={(taskId) => {
+        void pausePipelineTask(taskId).catch((error) => {
+          toast.error(`暂停失败：${error instanceof Error ? error.message : String(error)}`)
+        })
+      }}
+      onParallelContinueTask={(taskId) => {
+        void continuePipelineTask(taskId).catch((error) => {
+          toast.error(`继续失败：${error instanceof Error ? error.message : String(error)}`)
+        })
+      }}
+      onParallelCancelTask={(taskId) => {
+        void cancelPipelineTask(taskId).catch((error) => {
+          toast.error(`取消失败：${error instanceof Error ? error.message : String(error)}`)
+        })
+      }}
       onSelectBook={handleSelectBook}
       onSelectCharacter={setSelectedCharacterId}
       onImportNovel={() => setInputDialogOpen(true)}
       onExtractStyle={handleLibraryExtractStyle}
       onExtractStoryFramework={handleOpenStoryFrameworkSelection}
       onCreateOutlineFromFramework={(frameworkId) => setOutlineCreatorFrameworkId(frameworkId)}
+      onOpenStoryMap={(bookPath) => {
+        setSelectedFile(null)
+        setActiveView("wiki")
+        setSelectedFile(`${bookPath}/story-map.html`)
+      }}
       onToggleStyle={handleLibraryToggleStyle}
       onAddSelectedSkillsToSoul={handleLibraryAddSkillsToSoul}
       onOpenSkillSelection={handleOpenCharacterSkillSelection}
       onReextractCharacters={handleLibraryReextractCharacters}
       onReextractSkill={openPipelineDialog}
       onConfigureAnalysisTask={openExistingPipelineDialog}
-      onPauseAnalysisTask={selectedPipelineTask ? () => void pausePipelineTask(selectedPipelineTask.id) : undefined}
-      onContinueAnalysisTask={selectedPipelineTask ? () => void continuePipelineTask(selectedPipelineTask.id) : undefined}
-      onRetryAnalysisTask={selectedPipelineTask ? () => {
-        const skill = selectedPipelineTask.currentSkill
-        const failedChunkId = skill ? selectedPipelineTask.modules[skill].failedChunkId : null
+      onSelectAnalysisCharacters={
+        selectedPipelineTask?.status === "awaiting-character-selection"
+          && (selectedPipelineTask.recognizedCharacters?.length ?? 0) > 0
+          ? () => openPipelineCharacterPicker(
+              selectedPipelineTask.id,
+              selectedPipelineTask.recognizedCharacters ?? [],
+            )
+          : undefined
+      }
+      onParallelRetryTask={selectedPipelineTask ? (taskId) => {
+        const target = bookAnalysisTasks.find((t) => t.id === taskId) ?? selectedPipelineTask
+        const skill = target.currentSkill
+        const failedChunkId = skill ? target.modules[skill].failedChunkId : null
         const retry = skill && failedChunkId
-          ? retryPipelineChunk(selectedPipelineTask.id, skill, failedChunkId)
-          : continuePipelineTask(selectedPipelineTask.id)
+          ? retryPipelineChunk(target.id, skill, failedChunkId)
+          : continuePipelineTask(target.id)
         void retry.catch((error) => toast.error(`重试失败：${error instanceof Error ? error.message : String(error)}`))
       } : undefined}
-      onCancelAnalysisTask={selectedPipelineTask ? () => void cancelPipelineTask(selectedPipelineTask.id) : undefined}
+      onRetryAnalysisChunk={selectedPipelineTask ? (skill, chunkId) => {
+        void retryPipelineChunk(selectedPipelineTask.id, skill, chunkId).catch((error) => {
+          toast.error(`重试区块失败：${error instanceof Error ? error.message : String(error)}`)
+        })
+      } : undefined}
       onDeleteBook={(bookId) => handleLibraryDeleteBook(bookId, selectedBookId)}
     />
     {pipelineDialog && (
@@ -658,19 +872,20 @@ export function BookAnalysisView() {
         initialRange={pipelineDialog.initialRange}
         onOpenChange={(open) => !open && setPipelineDialog(null)}
         onSubmit={async ({ range, selectedSkills }) => {
-          await configureTaskRange(pipelineDialog.taskId, range, selectedSkills)
+          const taskId = pipelineDialog.taskId
+          const chapters = pipelineDialog.chapters
+          const bookPath = useBookAnalysisPipelineStore.getState().tasks.find((t) => t.id === taskId)?.bookPath
+          await configureTaskRange(taskId, range, selectedSkills)
           setPipelineDialog(null)
-          void startPipelineTask(pipelineDialog.taskId).then(async () => {
-            await reloadLibraryState()
-            if (selectedSkills.includes("characters")) {
-              toast.success("角色信息已提取完成，可选择角色生成 Skill。", {
-                persistent: true,
-                action: { label: "打开角色信息", onClick: handleOpenCharacterSkillSelection },
-              })
+          if (selectedSkills.includes("characters")) {
+            if (!bookPath) {
+              toast.error("未找到分析任务作品路径")
+              return
             }
-          }).catch((error) => {
-            toast.error(`分析失败：${error instanceof Error ? error.message : String(error)}`)
-          })
+            await recognizeCharactersForPipelineTask(taskId, bookPath, range, chapters)
+            return
+          }
+          startPipelineWithErrorToast(taskId)
         }}
       />
     )}
@@ -683,6 +898,61 @@ export function BookAnalysisView() {
         onSubmit={handleGenerateSelectedCharacterSkills}
       />
     )}
+    {(() => {
+      const pickerTask = pipelineCharacterPicker
+        ? pipelineTasks.find((task) => task.id === pipelineCharacterPicker.taskId)
+        : null
+      const pickerCharacters = pickerTask?.recognizedCharacters ?? []
+      if (!pipelineCharacterPicker || pickerCharacters.length === 0) return null
+      return (
+        <CharacterSelectionPanel
+          characters={pickerCharacters}
+          selectedIds={pipelineCharacterPicker.selectedIds}
+          onToggle={(id) => {
+            setPipelineCharacterPicker((current) => {
+              if (!current) return current
+              const selected = current.selectedIds.includes(id)
+                ? current.selectedIds.filter((item) => item !== id)
+                : [...current.selectedIds, id]
+              return { ...current, selectedIds: selected }
+            })
+          }}
+          onSelectAllMain={() => {
+            setPipelineCharacterPicker((current) => {
+              if (!current) return current
+              return {
+                ...current,
+                selectedIds: pickerCharacters
+                  .filter((character) => character.category === "主角" || character.category === "配角")
+                  .map((character) => character.id),
+              }
+            })
+          }}
+          onClear={() => {
+            setPipelineCharacterPicker((current) => current ? { ...current, selectedIds: [] } : current)
+          }}
+          onCancel={() => setPipelineCharacterPicker(null)}
+          onClose={() => setPipelineCharacterPicker(null)}
+          confirming={pipelineCharacterConfirming}
+          onConfirm={() => {
+            const taskId = pipelineCharacterPicker.taskId
+            const selectedIds = pipelineCharacterPicker.selectedIds
+            setPipelineCharacterConfirming(true)
+            void confirmCharacterSelection(taskId, selectedIds)
+              .then(() => {
+                setPipelineCharacterPicker(null)
+                startPipelineWithErrorToast(taskId)
+              })
+              .catch((error) => {
+                toast.error(`启动深度分析失败：${error instanceof Error ? error.message : String(error)}`)
+              })
+              .finally(() => {
+                setPipelineCharacterConfirming(false)
+              })
+          }}
+        />
+      )
+    })()}
     </>
   )
 

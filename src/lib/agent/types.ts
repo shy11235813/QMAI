@@ -1,6 +1,7 @@
 import type { LlmConfig } from "@/stores/wiki-store"
 import type { ChatMessage, RequestOverrides } from "../llm-providers"
 import type { LlmUsage } from "../llm-usage"
+import type { LlmRequestCacheTrace } from "../llm-request-trace"
 
 export interface ToolParameter {
   type: "string" | "number" | "boolean" | "object" | "array" | "integer"
@@ -18,6 +19,12 @@ export interface ToolExecutionContext {
   toolName: string
   onToolEvent?: (event: AgentToolEvent) => void
   onActivityEvent?: (event: AgentActivityEvent) => void
+  onRequestTrace?: (trace: LlmRequestCacheTrace) => void
+  /**
+   * 工具直接向用户交付终稿。多次调用按覆盖处理，最后一次为准。
+   * 仅 finalizesRun 工具需要调用。
+   */
+  onFinalContent?: (content: string) => void
 }
 
 export interface Tool {
@@ -27,6 +34,17 @@ export interface Tool {
   permission?: ToolPermission
   /** 0 表示不使用通用工具超时，适用于内部有阶段进度和取消信号的长流程工具。 */
   executeTimeoutMs?: number
+  /**
+   * 该工具经 onFinalContent 自行交付终稿；成功交付后 runner 立即结束本 run，
+   * 不再让模型复述或改写（见 AgentRunner / CodexAppServerRunner 的交付短路）。
+   */
+  finalizesRun?: boolean
+  /**
+   * Build trusted arguments when this tool is mandatory but the model fails
+   * to call it. Only explicitly approved deterministic fallback entrypoints
+   * should implement this hook.
+   */
+  buildRequiredToolFallbackParams?: (input: { taskGoal: string }) => Record<string, unknown>
   parameters: Record<string, ToolParameter>
   execute(params: Record<string, unknown>, signal?: AbortSignal, context?: ToolExecutionContext): Promise<string>
   generatePreview?: (params: Record<string, unknown>, signal?: AbortSignal, context?: ToolExecutionContext) => Promise<string>
@@ -58,6 +76,29 @@ export interface AgentConfig {
   projectPath?: string
   /** Stage F: 本次任务目标，用于断点恢复 */
   taskGoal?: string
+  /**
+   * 本 run 结束前必须至少发起过一次的工具名。
+   * 缺则拒绝无 tool 终稿并续轮（见 AgentRunner required-tools gate）。
+   */
+  requiredToolsOnce?: string[]
+  /** Internal retry policy: execute deterministic required-tool fallbacks before asking the model. */
+  forceRequiredToolsImmediately?: boolean
+}
+
+export interface RequiredToolRunDiagnostics {
+  requiredTools: string[]
+  satisfiedTools: string[]
+  missingTools: string[]
+  fallbackAttempted: boolean
+  fallbackTool?: string
+  fallbackStatus?: "success" | "error" | "unavailable"
+  fallbackError?: string
+  provider: LlmConfig["provider"]
+  model: string
+  reasoningMode: string
+  roundsUsed: number
+  finishReasons: string[]
+  observedToolCalls: Array<{ round: number; index: number; name?: string }>
 }
 
 export interface AgentToolEvent {
@@ -123,11 +164,18 @@ export interface AgentStageTrace {
 
 export interface AgentRunCallbacks {
   onText: (chunk: string) => void
+  onReasoningToken?: (chunk: string) => void
   onToolCall: (call: ToolCall) => void
   onToolResult: (callId: string, result: string) => void
   onToolError: (callId: string, error: string) => void
   onToolEvent?: (event: AgentToolEvent) => void
   onActivityEvent?: (event: AgentActivityEvent) => void
+  /** finalizesRun 工具交付的终稿，按覆盖处理。 */
+  onFinalContent?: (content: string) => void
+  /** Usage for the current/latest provider request. */
+  onUsage?: (usage: LlmUsage) => void
+  onRequestTrace?: (trace: LlmRequestCacheTrace) => void
+  onUserMemoryDecision?: (decision: import("@/lib/user-memory/decision-trace").UserMemoryDecision | null) => void
   onDone: () => void
   onError: (error: Error) => void
 }
@@ -138,6 +186,7 @@ export interface AgentMessage {
   tool_calls?: { id: string; type: "function"; function: { name: string; arguments: string } }[]
   tool_call_id?: string
   name?: string
+  reasoning_content?: string
 }
 
 export interface AgentRunRecord {
@@ -154,7 +203,20 @@ export interface AgentRunRecord {
   }[]
   roundsUsed: number
   finalText: string
+  /** Cumulative provider usage across all requests in this agent run. */
   usage?: LlmUsage
+  /** Provider-managed thread totals cannot be assigned a reliable internal request count. */
+  usageAggregationScope?: "workflow" | "provider_thread"
+  providerRequestCountAvailable?: boolean
+  /** Provider usage for the final request only; used for context-window UI. */
+  lastRequestUsage?: LlmUsage
+  /** Sanitized request traces for this run, including nested workflow calls. */
+  requestTraces?: LlmRequestCacheTrace[]
+  omittedRequestTraceCount?: number
+  /** Memory decision from the first LLM round that applied user memory. */
+  userMemoryDecision?: import("@/lib/user-memory/decision-trace").UserMemoryDecision | null
+  /** Required-tool convergence and sanitized provider/tool-selection diagnostics. */
+  requiredToolDiagnostics?: RequiredToolRunDiagnostics
 }
 
 export const DEFAULT_MAX_ROUNDS = 15

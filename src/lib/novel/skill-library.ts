@@ -1,4 +1,4 @@
-import type { LegacyAiWorkflowMode } from "@/lib/agent/workflow-mode"
+import type { AiWorkflowMode } from "@/lib/agent/workflow-mode"
 
 export type SkillKind =
   | "style"
@@ -16,7 +16,7 @@ export type SkillStage =
   | "rewrite"
   | "output"
 
-export type SkillMode = LegacyAiWorkflowMode
+export type SkillMode = AiWorkflowMode
 
 export interface SkillCategory {
   id: string
@@ -44,7 +44,7 @@ export interface UserSkill {
 
 export const DEFAULT_SKILL_PRIORITY = 50
 
-export interface SkillFilter {
+interface SkillFilter {
   mode?: SkillMode
   stage?: SkillStage
   kind?: SkillKind

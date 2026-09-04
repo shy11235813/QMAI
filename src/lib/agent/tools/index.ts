@@ -1,6 +1,6 @@
 import type { ToolRegistry } from "../registry"
 import type { AgentToolEvent, Tool } from "../types"
-import type { LegacyAiWorkflowMode } from "@/lib/agent/workflow-mode"
+import type { AiWorkflowMode } from "@/lib/agent/workflow-mode"
 import { createReadChapterTool } from "./read-chapter"
 import { createReadOutlineTool } from "./read-outline"
 import { createReadMemoryTool } from "./read-memory"
@@ -37,7 +37,7 @@ export interface VirtualToolContext {
   contextPack?: ContextPack
   /** ContextPack token budget; resolved from model window when omitted. */
   tokenBudget?: number
-  /** Session model context window in characters. */
+  /** Session model context window in tokens. */
   maxContextSize?: number
 }
 
@@ -52,19 +52,20 @@ export interface ToolFactoryOptions {
   mcpTools?: Tool[]
   draftMode?: boolean
   projectPath?: string
-  /** Session model context window in characters (for trim_context defaults). */
+  /** Session model context window in tokens (for trim_context defaults). */
   maxContextSize?: number
   sourceConversationId?: string
   sourceMessageId?: string
   enabledToolNames?: string[]
   disabledTools?: string[]
   llmConfig?: LlmConfig
-  /** 章节正文专用模型。Agent 调度可使用默认模型，但正文仍必须使用聊天框模型。 */
+  /** 章节正文专用模型。Agent 调度可使用默认模型，但正文仍必须使用聊天框模型。快速模式主 Agent 直接出稿，会话模型与此相同。 */
   chapterWritingLlmConfig?: LlmConfig
-  aiWorkflowMode?: LegacyAiWorkflowMode
+  aiWorkflowMode?: AiWorkflowMode
   runDeepChapterGeneration?: RunDeepChapterGeneration
   onToolEvent?: (event: AgentToolEvent) => void
   getPlanBlueprint?: () => string | undefined
+  getSelectedSkillsPrompt?: () => string | undefined
   readTextFile?: (path: string) => Promise<string>
 }
 
@@ -124,6 +125,7 @@ export function registerAllBuiltInTools(registry: ToolRegistry, options: ToolFac
       runDeepChapterGeneration: options.runDeepChapterGeneration,
       onToolEvent: options.onToolEvent,
       getPlanBlueprint: options.getPlanBlueprint,
+      getSelectedSkillsPrompt: options.getSelectedSkillsPrompt,
     }))
   }
   for (const tool of options.mcpTools ?? []) {

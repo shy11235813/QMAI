@@ -4,7 +4,6 @@ import { Check, MoreHorizontal, X } from "lucide-react"
 import { useWikiStore } from "@/stores/wiki-store"
 import { resolveDefaultModel, resolveNovelModel, formatResolvedModelLabel } from "@/lib/novel/model-resolver"
 import type { FinalChapterSavePhase } from "@/stores/wiki-store"
-import { useReviewStore } from "@/stores/review-store"
 import { deleteFile, fileExists, readFile, writeFileAtomic, writeFileIfAbsent, listDirectory } from "@/commands/fs"
 import { normalizePath } from "@/lib/path-utils"
 import { getFileCategory, isBinary } from "@/lib/file-types"
@@ -23,6 +22,7 @@ import { TextTransformPreviewDialog } from "@/components/novel/text-transform-pr
 import { DeAiSkillOptionsPanel } from "@/components/skill-library/de-ai-skill-picker"
 import { useDeAiSkillOptions } from "@/components/skill-library/use-de-ai-skill-options"
 import { buildDeAiRewriteMessages } from "@/lib/novel/de-ai-adapter"
+import { filterDeAiOutput } from "@/lib/novel/de-ai-output"
 import {
   loadDeAiSkillConfig,
   resolveEffectiveDeAiSkill,
@@ -44,6 +44,7 @@ import { useOutlineGenerationStore, type OutlineGenerationTask } from "@/stores/
 import { useImportProgressStore } from "@/stores/import-progress-store"
 import {
   buildPolishSelectionMessages,
+  extractDeAiChapterText,
   rebuildChapterBody,
   replaceChapterBodySelection,
   splitChapterHeading,
@@ -51,10 +52,10 @@ import {
   type ChapterSelectionAction,
 } from "@/lib/chapter-selection"
 import { shouldApplyDiskToEditor } from "@/lib/editor-disk-sync"
-import { registerEditorDiskSyncHandler } from "@/lib/editor-disk-sync-session"
 import { registerEditorExternalUpdateHandler } from "@/lib/editor-external-update-session"
 import { createChapterExternalUpdateCoordinator } from "@/lib/chapter-external-update-coordinator"
 import { applyOpenChapterBodyUpdate, createDeAiBatchChapterApplier } from "@/lib/novel/de-ai-batch/chapter-apply"
+import { acquireDeAiChapterSlot } from "@/lib/novel/de-ai-batch/chapter-concurrency"
 import { toast } from "@/lib/toast"
 import { selectProjectDeAiReview, selectProjectDeAiTasks, useDeAiTaskStore } from "@/stores/de-ai-task-store"
 import { DeAiBatchReviewDialog } from "@/components/novel/de-ai-batch-review-dialog"
@@ -65,6 +66,19 @@ const SnapshotViewer = lazy(async () => {
   const mod = await import("@/components/novel/snapshot-viewer")
   return { default: mod.SnapshotViewer }
 })
+
+function extractDeAiResult(content: string): string {
+  return extractDeAiChapterText(filterDeAiOutput(content))
+}
+
+function finishDeAiTaskResult(taskId: string, content: string): void {
+  const candidate = extractDeAiResult(content)
+  if (candidate.trim()) {
+    useDeAiTaskStore.getState().finishTask(taskId, candidate)
+    return
+  }
+  useDeAiTaskStore.getState().failTask(taskId, "去AI味未返回正文")
+}
 
 function inferEditorMode(path: string): "read" | "edit" {
   const normalized = path.replace(/\\/g, "/")
@@ -338,11 +352,6 @@ export function PreviewPanel() {
   }, [bumpDataVersion, chapterExternalUpdateCoordinator, rememberLoadedChapter, setFileContent])
 
   useEffect(() => registerEditorExternalUpdateHandler(applyExternalChapterBody), [applyExternalChapterBody])
-
-  useEffect(() => {
-    registerEditorDiskSyncHandler(applyDiskSyncIfSafe)
-    return () => registerEditorDiskSyncHandler(null)
-  }, [applyDiskSyncIfSafe])
 
   useEffect(() => {
     setChapterDeAiSkillId(undefined)
@@ -664,18 +673,14 @@ export function PreviewPanel() {
 
   const phaseLabelMap: Record<FinalChapterSavePhase, string> = {
     saving: t("novel.chapter.savingAsFinal"),
-    reviewing: t("novel.chapter.reviewInProgress"),
     saved: t("novel.chapter.savedAsFinal"),
     reingesting: t("novel.chapter.savingAsFinal"),
     ingested: t("novel.chapter.ingestSuccess"),
-    blocked_by_review: t("novel.chapter.reviewBlockedWithErrors"),
     ingest_failed: t("novel.chapter.ingestFailedRetry"),
     ingest_no_llm: t("novel.chapter.ingestNoLlmKey"),
     ingest_no_chapter_number: "章节已保存为正式章节，但快照生成失败：章节编号无效。请在章节2栏中重命名章节以修正编号。",
     ingest_not_final: "章节已保存为正式章节，但快照生成失败：章节状态异常，请检查章节是否正确标记为终稿。",
     ingest_extract_failed: "章节已保存为正式章节，但快照生成失败：LLM 生成超时或返回格式错误，请重试。",
-    review_warnings: t("novel.chapter.reviewWarningsButProceeding"),
-    review_failed_proceed: t("novel.chapter.reviewFailedProceeding"),
   }
 
   const visibleSaveStatus = (() => {
@@ -831,39 +836,6 @@ export function PreviewPanel() {
 
     const novelConfig = useWikiStore.getState().novelConfig
 
-    if (novelConfig.reviewBeforeSave) {
-      updatePhase(true, "reviewing")
-      try {
-        const chapterNumber = chapterFrontmatter.chapterNumber as number | undefined
-        const { reviewChapter } = await import("@/lib/novel/review-adapter")
-        const results = await reviewChapter(project.path, currentContent, chapterNumber)
-        if (results.length > 0) {
-          const reviewStore = useReviewStore.getState()
-          reviewStore.addNovelReviewEntry({
-            id: `chapter-${chapterNumber}-${Date.now()}`,
-            chapterNumber: chapterNumber ?? 0,
-            results,
-            createdAt: new Date().toISOString(),
-            resolved: false,
-          })
-        }
-        const errors = results.filter(r => r.severity === "error")
-        const warnings = results.filter(r => r.severity === "warning")
-
-        if (errors.length > 0) {
-          updatePhase(false, "blocked_by_review", { count: errors.length, warnings: warnings.length })
-          setIsSavingFinal(false)
-          return
-        }
-
-        if (warnings.length > 0) {
-          updatePhase(true, "review_warnings", { count: warnings.length })
-        }
-      } catch {
-        updatePhase(true, "review_failed_proceed")
-      }
-    }
-
     try {
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current)
@@ -917,7 +889,10 @@ export function PreviewPanel() {
             completed: result.snapshot ? 1 : 0,
             total: 1,
             currentTitle: "",
-            message: result.snapshot ? `${chapterTitle} 提取完成` : `${chapterTitle} 提取失败`,
+            message: result.snapshot
+              ? `${chapterTitle} 提取完成`
+              : `${chapterTitle} 提取失败：${result.error ?? result.failReason ?? "未知错误"}`,
+            error: result.error,
           })
           if (result.snapshot) {
             updatePhase(false, "ingested", { chapter: result.snapshot.chapterNumber })
@@ -975,7 +950,10 @@ export function PreviewPanel() {
         completed: result.snapshot ? 1 : 0,
         total: 1,
         currentTitle: "",
-        message: result.snapshot ? `${chapterTitle} 提取完成` : `${chapterTitle} 提取失败`,
+        message: result.snapshot
+          ? `${chapterTitle} 提取完成`
+          : `${chapterTitle} 提取失败：${result.error ?? result.failReason ?? "未知错误"}`,
+        error: result.error,
       })
       if (result.snapshot) {
         updatePhase(false, "ingested", { chapter: result.snapshot.chapterNumber })
@@ -990,7 +968,8 @@ export function PreviewPanel() {
         completed: 0,
         total: 1,
         currentTitle: "",
-        message: `${chapterTitle} 提取失败`,
+        message: `${chapterTitle} 提取失败：${message}`,
+        error: message,
       })
       updatePhase(false, "ingest_failed", { message: message.slice(0, 100) })
     } finally {
@@ -1019,7 +998,8 @@ export function PreviewPanel() {
 
   const runWholeChapterDeAi = useCallback(async (skillContent: string, skillName: string) => {
     await syncDiskBeforeAction()
-    const source = wikiEditorRef.current?.getCurrentMarkdown() ?? fileContentRef.current
+    const markdown = wikiEditorRef.current?.getCurrentMarkdown() ?? fileContentRef.current
+    const source = extractDeAiChapterText(markdown)
     if (!source.trim() || !selectedFile || !project) return
     const state = useWikiStore.getState()
     const llmConfig = resolveNovelModel(state.llmConfig, state.novelConfig, "deAi")
@@ -1039,9 +1019,12 @@ export function PreviewPanel() {
       modelName: modelLabel,
       sourceContent: source,
     })
+    const release = await acquireDeAiChapterSlot()
     let result = ""
     let doneCalled = false
     try {
+      const current = useDeAiTaskStore.getState().tasks.find((task) => task.id === taskId)
+      if (!current || current.status === "cancelled") return
       await streamChat(
         llmConfig,
         buildDeAiRewriteMessages(source, skillContent),
@@ -1051,7 +1034,7 @@ export function PreviewPanel() {
           },
           onDone: () => {
             doneCalled = true
-            useDeAiTaskStore.getState().finishTask(taskId, result)
+            finishDeAiTaskResult(taskId, result)
           },
           onError: (error) => {
             doneCalled = true
@@ -1062,17 +1045,15 @@ export function PreviewPanel() {
       )
       // 兜底：streamChat 正常返回但未调用 onDone/onError 时，用 result 完成
       if (!doneCalled) {
-        if (result.trim()) {
-          useDeAiTaskStore.getState().finishTask(taskId, result)
-        } else {
-          useDeAiTaskStore.getState().failTask(taskId, "去AI味未返回内容")
-        }
+        finishDeAiTaskResult(taskId, result)
       }
     } catch (err) {
       console.error("去AI味处理失败:", err)
       if (!doneCalled) {
         useDeAiTaskStore.getState().failTask(taskId, String(err))
       }
+    } finally {
+      release()
     }
   }, [syncDiskBeforeAction, selectedFile, project, chapterHeader, chapterDeAiOptions.currentSkillId])
 
@@ -1114,10 +1095,15 @@ export function PreviewPanel() {
           },
           onDone: () => {
             if (selectedFileRef.current !== actionFile) return
+            const candidate = action === "de-ai" ? filterDeAiOutput(result) : result
+            if (!candidate.trim()) {
+              toast.error(`${actionLabel}失败：模型未返回正文`)
+              return
+            }
             setSelectionTransformAction(action)
             setSelectionTransformSelection(selection)
             setSelectionTransformSourceContent(selection.text)
-            setSelectionTransformCandidateContent(result)
+            setSelectionTransformCandidateContent(candidate)
             setSelectionTransformSkillName(action === "de-ai" ? skillName ?? "" : "")
             setSelectionTransformOpen(true)
           },
@@ -1287,7 +1273,7 @@ export function PreviewPanel() {
               <div className="flex flex-col">
                 <div className="text-sm font-medium truncate">{selectedTrashItem.name}</div>
                 <div className="text-xs text-muted-foreground truncate">
-                  {t("trash.deletedItem", { defaultValue: "已删除项目" })} · {selectedTrashItem.kind === "chapter" ? t("trash.kindChapter", { defaultValue: "章节" }) : selectedTrashItem.kind === "outline" ? t("trash.kindOutline", { defaultValue: "大纲" }) : selectedTrashItem.kind === "history" ? t("trash.kindHistory", { defaultValue: "历史记录" }) : t("trash.kindPage", { defaultValue: "页面" })}
+                  {t("trash.deletedItem", { defaultValue: "已删除项目" })} · {selectedTrashItem.kind === "chapter" ? t("trash.kindChapter", { defaultValue: "章节" }) : selectedTrashItem.kind === "outline" ? t("trash.kindOutline", { defaultValue: "大纲" }) : selectedTrashItem.kind === "history" ? t("trash.kindHistory", { defaultValue: "历史记录" }) : selectedTrashItem.kind === "skill" ? t("trash.kindSkill", { defaultValue: "技能/画像" }) : selectedTrashItem.kind === "storymap" ? t("trash.kindStoryMap", { defaultValue: "故事导图" }) : t("trash.kindPage", { defaultValue: "页面" })}
                 </div>
                 <div className="text-xs text-muted-foreground truncate">
                   {t("trash.originalPath", { defaultValue: "原路径" })}: {selectedTrashItem.originalPath}
@@ -1650,6 +1636,10 @@ export function PreviewPanel() {
             key={selectedFile}
             filePath={selectedFile}
             textContent={fileContent}
+            onSave={async (content) => {
+              await writeFileAtomic(selectedFile, content)
+              setFileContent(content)
+            }}
           />
         )}
       </div>
@@ -1774,11 +1764,11 @@ export function PreviewPanel() {
              onConfirm={async (_taskId, chapterId, candidateContent) => {
               const task = readyTasks.find((t) => t.id === chapterId)
               if (!task) return
+              const body = extractDeAiChapterText(candidateContent)
               try {
-                await applyDeAiBatchChapter(task.chapterPath, candidateContent)
-                useDeAiTaskStore.getState().updateTask(chapterId, { candidateContent })
-                useDeAiTaskStore.getState().confirmTask(chapterId)
-                useDeAiTaskStore.getState().closeReview(project.path)
+                await applyDeAiBatchChapter(task.chapterPath, body)
+                useDeAiTaskStore.getState().updateTask(chapterId, { candidateContent: body })
+                useDeAiTaskStore.getState().confirmTaskAndAdvanceReview(chapterId)
                 toast.success(`${task.chapterTitle} 去AI味结果已保存`)
               } catch (err) {
                 console.error("保存去AI味结果失败:", err)
@@ -1788,7 +1778,7 @@ export function PreviewPanel() {
              onSaveDraft={async (_taskId, chapterId, candidateContent) => {
                const task = readyTasks.find((item) => item.id === chapterId)
                if (!task) return
-               await handleDeAiSaveDraft(task.chapterPath, candidateContent)
+               await handleDeAiSaveDraft(task.chapterPath, extractDeAiChapterText(candidateContent))
              }}
              onRegenerate={async (_taskId, chapterId) => {
               const task = readyTasks.find((t) => t.id === chapterId)
@@ -1804,15 +1794,19 @@ export function PreviewPanel() {
                 useDeAiTaskStore.getState().failTask(chapterId, "未配置可用的 AI 模型")
                 return
               }
+              const release = await acquireDeAiChapterSlot()
               let result = ""
               try {
+                const current = useDeAiTaskStore.getState().tasks.find((item) => item.id === chapterId)
+                if (!current || current.status === "cancelled") return
+                const source = extractDeAiChapterText(task.sourceContent)
                 await streamChat(
                   llmConfig,
-                  buildDeAiRewriteMessages(task.sourceContent, task.skillContent),
+                  buildDeAiRewriteMessages(source, task.skillContent),
                   {
                     onToken: (token) => { result += token },
                     onDone: () => {
-                      useDeAiTaskStore.getState().finishTask(chapterId, result)
+                      finishDeAiTaskResult(chapterId, result)
                     },
                     onError: (error) => {
                       useDeAiTaskStore.getState().failTask(chapterId, error.message ?? String(error))
@@ -1821,6 +1815,8 @@ export function PreviewPanel() {
                 )
               } catch (err) {
                 useDeAiTaskStore.getState().failTask(chapterId, String(err))
+              } finally {
+                release()
               }
             }}
             onCancelChapter={(_taskId, chapterId) => {

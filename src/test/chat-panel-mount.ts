@@ -27,14 +27,12 @@ const wikiState = {
   selectedFile: null,
   aiWorkflowMode: "standard",
   planExecuteEnabled: false,
-  deepChapterEnabled: false,
   novelConfig: { contextTokenBudget: 0 },
   setActiveView: vi.fn(),
   setAiChatModel: vi.fn(),
   setAiWorkflowMode: vi.fn(),
   setPlanExecuteEnabled: vi.fn(),
   setChatEditModeEnabled: vi.fn(),
-  setDeepChapterEnabled: vi.fn(),
   setSelectedFile: vi.fn(),
 }
 
@@ -132,6 +130,7 @@ vi.mock("@/commands/fs", () => ({
   deleteFile: vi.fn(async () => {}),
   readFile: vi.fn(async () => ""),
   fileExists: vi.fn(async () => false),
+  getFileSize: vi.fn(async () => 0),
   writeFileAtomic: vi.fn(async () => {}),
   listDirectory: vi.fn(async () => []),
 }))
@@ -142,12 +141,13 @@ vi.mock("@/lib/project-refresh", () => ({
 
 vi.mock("@/lib/project-store", () => ({
   saveAiChatModel: vi.fn(async () => {}),
+  saveAiWorkflowMode: vi.fn(async () => {}),
 }))
 
 import { ChatPanel } from "@/components/chat/chat-panel"
 import { useChatStore } from "@/stores/chat-store"
 
-export interface RenderChatPanelOptions {
+interface RenderChatPanelOptions {
   activeConversation?: boolean
   activeConversationId?: string | null
   conversations?: Conversation[]

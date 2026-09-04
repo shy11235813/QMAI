@@ -29,8 +29,18 @@ import {
   resolveStoredVisualStyle,
   type VisualStyle,
 } from "@/lib/visual-style-settings"
-import { DEFAULT_AI_WORKFLOW_MODE, resolveAiWorkflowMode, type AiWorkflowMode, type LegacyAiWorkflowMode } from "@/lib/agent/workflow-mode"
+import {
+  DEFAULT_AI_WORKFLOW_MODE,
+  DEFAULT_OUTLINE_WORKFLOW_MODE,
+  type AiWorkflowMode,
+  type OutlineWorkflowMode,
+} from "@/lib/agent/workflow-mode"
 import { DEFAULT_MCP_CONFIG, type McpConfig } from "@/lib/mcp/config"
+import {
+  normalizeProviderConfigs,
+  normalizeUserLlmConfig,
+} from "@/lib/llm-context-size"
+import type { CodexSpeedMode } from "@/lib/codex-cli-speed"
 
 const GRAPH_LABEL_MODE_KEY = "lk-graph-label-display-mode"
 const GRAPH_EDGE_COLOR_KEY = "lk-graph-edge-color"
@@ -41,10 +51,8 @@ const UI_FONT_SIZE_SCALE_KEY = "qmai-ui-font-size-scale"
 const UI_FONT_FAMILY_KEY = "qmai-ui-font-family"
 const SIDEBAR_NAV_CONFIG_KEY = "qmai-sidebar-nav-config"
 
-export type SettingsCategoryId =
-  | "llm"
-  | "rerank"
-  | "embedding"
+type SettingsCategoryId =
+  | "model"
   | "network"
   | "interface"
   | "novel"
@@ -140,14 +148,23 @@ interface LlmConfig {
   customEndpoint: string
   azureApiVersion?: string
   azureModelFamily?: AzureModelFamily
-  maxContextSize: number // max context window in characters
+  /** The model's context window, in TOKENS, as published on its spec sheet. */
+  maxContextSize: number
+  /** The model's maximum output, in TOKENS. A capability ceiling, not a
+   *  per-request size: what actually gets sent is min(workflow need, this). */
+  maxOutputTokens?: number
   apiMode?: CustomApiMode
   reasoning?: ReasoningConfig
   localCliIsolation?: boolean
   codexCliTimeoutMinutes?: number
+  codexSpeedMode?: CodexSpeedMode
+  /** Cursor ACP `fast=` parameter. Independent of Codex Fast. */
+  cursorSpeedMode?: CodexSpeedMode
+  /** When false, Agent requests omit tools/tool_choice. Default/undefined = enabled. */
+  functionCallingEnabled?: boolean
 }
 
-export type SearchProvider = "tavily" | "serpapi" | "searxng" | "none"
+export type SearchProvider = "bocha" | "qiniu" | "metaso" | "tavily" | "serpapi" | "searxng" | "none"
 export type SerpApiEngine =
   | "google"
   | "google_news"
@@ -297,6 +314,7 @@ interface SourceWatchConfig {
 }
 
 export interface NovelConfig {
+  /** @deprecated Always 0 (auto from model window). Kept for config schema compatibility. */
   contextTokenBudget: number
   recentSummaryWindow: number
   searchTopK: number
@@ -304,11 +322,10 @@ export interface NovelConfig {
   chapterTargetChars: number
   autoIngestOnSave: boolean
   autoExtractOnImport: boolean
-  reviewBeforeSave: boolean
-  /** 深度生成阶段0：读取并 LLM 分析前几章完整正文。关闭可省一次调用，记忆库的近期摘要与上一章结尾仍会注入（默认关）。 */
+  /** 前情分析：读取并 LLM 分析前几章完整正文。快速模式始终跳过；标准/严格模式跟随此开关。关闭时记忆库的近期摘要与上一章结尾仍会注入（默认关）。 */
   deepPreviousChaptersAnalysis: boolean
-  /** 深度生成阶段4-5：AI 审稿 + 自动返修。关闭则初稿直接进入简单审查与去AI味，省审稿与返修调用（默认开）。 */
-  deepChapterReview: boolean
+  /** 章节写作联网补搜：本地缺实体时自动联网。快速模式始终跳过；标准/严格模式跟随此开关。需先配置网页搜索源（默认开）。 */
+  writingWebSearchEnabled: boolean
   /** 审稿（含六维审查）使用的 reasoning 档位。下调可省审稿推理 Token，但连贯性把关会变弱（默认 high）。 */
   reviewReasoningEffort: "low" | "medium" | "high"
   /** 默认模型（工作流）：拆文库、剧情推演室、去重等。空字符串表示跟随 AI 会话模型。 */
@@ -319,7 +336,7 @@ export interface NovelConfig {
   extractModel: string
   /** 去 AI 味：章节预览去 AI 味、深度生成阶段6。空字符串表示跟随默认模型。 */
   deAiModel: string
-  /** 批量去 AI 味同时运行的作品 Agent 数，范围 1–5。 */
+  /** 批量去 AI 味同时运行的章节数，范围 1–5。 */
   deAiBatchConcurrency: number
   /** 社区摘要自动提取：开启后每 N 章用 LLM 为图谱社区生成叙事摘要，用于回答全局性问题（默认开）。 */
   communitySummaryEnabled: boolean
@@ -338,9 +355,8 @@ export const DEFAULT_NOVEL_CONFIG: NovelConfig = {
   chapterTargetChars: 3000,
   autoIngestOnSave: true,
   autoExtractOnImport: true,
-  reviewBeforeSave: false,
   deepPreviousChaptersAnalysis: false,
-  deepChapterReview: true,
+  writingWebSearchEnabled: true,
   reviewReasoningEffort: "high",
   defaultLlmModel: "",
   writingModel: "",
@@ -443,13 +459,18 @@ export interface ProviderOverride {
   azureModelFamily?: AzureModelFamily
   apiMode?: CustomApiMode
   maxContextSize?: number
+  maxOutputTokens?: number
   reasoning?: ReasoningConfig
   localCliIsolation?: boolean
   codexCliTimeoutMinutes?: number
+  codexSpeedMode?: CodexSpeedMode
+  cursorSpeedMode?: CodexSpeedMode
   /** 是否在 AI 会话中显示该 provider 下的模型（仅用于自定义供应商）。默认 true。 */
   enabled?: boolean
   /** 已保存的模型列表（仅用于自定义供应商） */
   savedModels?: SavedModel[]
+  /** When false, Agent requests for this provider omit tools/tool_choice. Default/undefined = enabled. */
+  functionCallingEnabled?: boolean
 }
 
 export type ProviderConfigs = Record<string, ProviderOverride>
@@ -467,32 +488,28 @@ interface AsyncTaskState extends BaseTaskState {
 
 export type FinalChapterSavePhase =
   | "saving"
-  | "reviewing"
   | "saved"
   | "reingesting"
   | "ingested"
-  | "blocked_by_review"
   | "ingest_failed"
   | "ingest_no_llm"
   | "ingest_no_chapter_number"
   | "ingest_not_final"
   | "ingest_extract_failed"
-  | "review_warnings"
-  | "review_failed_proceed"
 
-export interface FinalChapterSaveState extends BaseTaskState {
+interface FinalChapterSaveState extends BaseTaskState {
   filePath: string
   saving: boolean
   phase: FinalChapterSavePhase | null
   params?: Record<string, string | number>
 }
 
-export interface LintRunState extends AsyncTaskState {
+interface LintRunState extends AsyncTaskState {
   hasRun: boolean
   results: LintResult[]
 }
 
-export interface ReviewRunState extends AsyncTaskState {
+interface ReviewRunState extends AsyncTaskState {
   results: NovelReviewResult[]
   thinking?: string
   dimensionResults?: Partial<Record<SixReviewDimensionKey, DimensionReviewResult>>
@@ -510,7 +527,7 @@ export interface PendingEditorHighlight {
 type LintRunFinishState = Omit<Partial<LintRunState>, "runId" | "projectPath" | "filePath">
 type ReviewRunFinishState = Omit<Partial<ReviewRunState>, "runId" | "projectPath" | "filePath">
 
-export const SKILL_LIBRARY_UNSAVED_CONFIRM = "当前 Skill 还有未保存修改，确定放弃修改吗？"
+const SKILL_LIBRARY_UNSAVED_CONFIRM = "当前 Skill 还有未保存修改，确定放弃修改吗？"
 
 export function confirmDiscardSkillLibraryDraft(): boolean {
   if (typeof window === "undefined" || typeof window.confirm !== "function") return true
@@ -549,7 +566,7 @@ interface WikiState {
   selectedMemoryCenterEntry: string | null
   chatExpanded: boolean
   searchPanelOpen: boolean
-  activeView: "wiki" | "sources" | "search" | "graph" | "lint" | "soul" | "skillLibrary" | "writingSkillLibrary" | "bookAnalysis" | "settings" | "trash" | "reviewCenter" | "storySimulation"
+  activeView: "wiki" | "sources" | "search" | "graph" | "lint" | "soul" | "skillLibrary" | "writingSkillLibrary" | "skillFavorites" | "bookAnalysis" | "settings" | "trash" | "reviewCenter" | "storySimulation"
   activeSettingsCategory: SettingsCategoryId | null
   selectedSoulId: string | null
   selectedSoulTab: "project" | "character"
@@ -560,7 +577,6 @@ interface WikiState {
   writingSkillLibraryDraftDirty: boolean
   selectedReviewDimension: string | null
   selectedReviewFilePath: string
-  selectedDismantlingProjectId: string | null
   graphMode: string
   graphDisplayMode: string
   graphColorMode: string
@@ -596,9 +612,8 @@ interface WikiState {
   novelMode: boolean
   chatEditModeEnabled: boolean
   aiWorkflowMode: AiWorkflowMode
+  outlineWorkflowMode: OutlineWorkflowMode
   planExecuteEnabled: boolean
-  /** 深度模式状态：跨视图切换保持开启 */
-  deepChapterEnabled: boolean
   novelConfig: NovelConfig
   /** 社区摘要生成错误信息（UI 层监听并弹窗提示） */
   communitySummaryError: string | null
@@ -638,7 +653,6 @@ interface WikiState {
   setWritingSkillLibraryDraftDirty: (dirty: boolean) => void
   setSelectedReviewDimension: (dimension: string | null) => void
   setSelectedReviewFilePath: (path: string) => void
-  setSelectedDismantlingProjectId: (id: string | null) => void
   setGraphMode: (mode: string) => void
   setGraphDisplayMode: (mode: string) => void
   setGraphColorMode: (mode: string) => void
@@ -668,9 +682,9 @@ interface WikiState {
   setSourceWatchConfig: (sourceWatchConfig: SourceWatchConfig) => void
   setNovelMode: (novelMode: boolean) => void
   setChatEditModeEnabled: (enabled: boolean) => void
-  setAiWorkflowMode: (mode: LegacyAiWorkflowMode) => void
+  setAiWorkflowMode: (mode: AiWorkflowMode) => void
+  setOutlineWorkflowMode: (mode: OutlineWorkflowMode) => void
   setPlanExecuteEnabled: (enabled: boolean) => void
-  setDeepChapterEnabled: (enabled: boolean) => void
   setNovelConfig: (config: Partial<NovelConfig>) => void
   setCommunitySummaryError: (error: string | null) => void
   setSearchHistory: (history: string[]) => void
@@ -714,7 +728,6 @@ export const useWikiStore = create<WikiState>((set) => ({
   writingSkillLibraryDraftDirty: false,
   selectedReviewDimension: null,
   selectedReviewFilePath: "",
-  selectedDismantlingProjectId: null,
   graphMode: "overview",
   graphDisplayMode: "graph",
   graphColorMode: "type",
@@ -816,7 +829,6 @@ export const useWikiStore = create<WikiState>((set) => ({
   setWritingSkillLibraryDraftDirty: (writingSkillLibraryDraftDirty) => set({ writingSkillLibraryDraftDirty }),
   setSelectedReviewDimension: (selectedReviewDimension) => set({ selectedReviewDimension }),
   setSelectedReviewFilePath: (selectedReviewFilePath) => set({ selectedReviewFilePath }),
-  setSelectedDismantlingProjectId: (selectedDismantlingProjectId) => set({ selectedDismantlingProjectId }),
   setGraphMode: (graphMode) => set({ graphMode }),
   setGraphDisplayMode: (graphDisplayMode) => set({ graphDisplayMode }),
   setGraphColorMode: (graphColorMode) => set({ graphColorMode }),
@@ -887,8 +899,8 @@ export const useWikiStore = create<WikiState>((set) => ({
   novelMode: true,
   chatEditModeEnabled: false,
   aiWorkflowMode: DEFAULT_AI_WORKFLOW_MODE,
+  outlineWorkflowMode: DEFAULT_OUTLINE_WORKFLOW_MODE,
   planExecuteEnabled: false,
-  deepChapterEnabled: false,
   novelConfig: { ...DEFAULT_NOVEL_CONFIG },
   communitySummaryError: null,
   searchHistory: [],
@@ -908,14 +920,16 @@ export const useWikiStore = create<WikiState>((set) => ({
   visualStyle: readStoredVisualStyle(),
   sidebarNavConfig: readStoredSidebarNavConfig(),
 
-  setLlmConfig: (llmConfig) => set({ llmConfig }),
+  setLlmConfig: (llmConfig) => set({ llmConfig: normalizeUserLlmConfig(llmConfig) }),
   setAiChatModel: (aiChatModel) => set({ aiChatModel }),
   setAiOutlineModel: (aiOutlineModel) => set((state) => ({
     aiOutlineModel,
     aiOutlineModelRevision: state.aiOutlineModelRevision + 1,
   })),
   setDefaultLlmModel: (defaultLlmModel) => set({ defaultLlmModel }),
-  setProviderConfigs: (providerConfigs) => set({ providerConfigs }),
+  setProviderConfigs: (providerConfigs) => set({
+    providerConfigs: normalizeProviderConfigs(providerConfigs),
+  }),
   setActivePresetId: (activePresetId) => set({ activePresetId }),
   setSearchApiConfig: (searchApiConfig) => set({ searchApiConfig }),
   setMcpConfig: (mcpConfig) => set({ mcpConfig }),
@@ -928,18 +942,9 @@ export const useWikiStore = create<WikiState>((set) => ({
   setSourceWatchConfig: (sourceWatchConfig) => set({ sourceWatchConfig }),
   setNovelMode: (novelMode) => set({ novelMode }),
   setChatEditModeEnabled: (chatEditModeEnabled) => set({ chatEditModeEnabled }),
-  setAiWorkflowMode: (aiWorkflowMode) => {
-    const resolvedMode = resolveAiWorkflowMode(aiWorkflowMode)
-    set({
-      aiWorkflowMode: resolvedMode,
-      deepChapterEnabled: resolvedMode === "strict",
-    })
-  },
+  setAiWorkflowMode: (aiWorkflowMode) => set({ aiWorkflowMode }),
+  setOutlineWorkflowMode: (outlineWorkflowMode) => set({ outlineWorkflowMode }),
   setPlanExecuteEnabled: (planExecuteEnabled) => set({ planExecuteEnabled }),
-  setDeepChapterEnabled: (deepChapterEnabled) => set({
-    deepChapterEnabled,
-    aiWorkflowMode: deepChapterEnabled ? "strict" : DEFAULT_AI_WORKFLOW_MODE,
-  }),
   setNovelConfig: (config) => set((state) => ({
     novelConfig: { ...state.novelConfig, ...config },
     ...(config.defaultLlmModel !== undefined
@@ -996,4 +1001,4 @@ export const useWikiStore = create<WikiState>((set) => ({
   bumpBindingVersion: () => set((state) => ({ bindingVersion: state.bindingVersion + 1 })),
 }))
 
-export type { WikiState, LlmConfig, SearchApiConfig, EmbeddingConfig, MultimodalConfig, OutputLanguage, ProxyConfig, ScheduledImportConfig, SourceWatchConfig, VisualStyle }
+export type { WikiState, LlmConfig, SearchApiConfig, EmbeddingConfig, MultimodalConfig, OutputLanguage, ProxyConfig, SourceWatchConfig }

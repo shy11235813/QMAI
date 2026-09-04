@@ -38,7 +38,7 @@ beforeEach(() => {
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers() })
 
 describe("outline-chat-store", () => {
-  it("加载时把旧字符串上下文摘要迁移为带依赖的结构", async () => {
+  it("加载时保留旧字符串摘要并自动写回瘦身结构", async () => {
     useWikiStore.setState({ project: { id: "p", name: "Novel", path: "E:/Novel" } })
     fsMocks.readFile.mockResolvedValue(JSON.stringify({
       conversations: [{ ...conversation("legacy-summary"), contextSummary: "旧大纲摘要" }],
@@ -49,21 +49,23 @@ describe("outline-chat-store", () => {
 
     expect(useOutlineChatStore.getState().conversations[0].contextSummary).toEqual({
       text: "旧大纲摘要",
-      dependencies: {},
       updatedAt: 0,
     })
+    expect(fsMocks.writeFile).toHaveBeenCalledWith(
+      "E:/Novel/.qmai/outline-chats.json",
+      expect.not.stringContaining("dependencies"),
+    )
   })
 
-  it("按会话隔离流式内容，并支持追加、读取和单独清理", () => {
+  it("按会话隔离运行状态提示，并支持读取和单独清理", () => {
     useOutlineChatStore.setState({ conversations: [conversation("a"), conversation("b")] })
     const store = useOutlineChatStore.getState()
-    store.setStreamingContent("a", "A")
-    store.appendStreamingContent("a", "内容")
-    store.setStreamingContent("b", "B内容")
-    expect(useOutlineChatStore.getState().streamingContents).toEqual({ a: "A内容", b: "B内容" })
-    expect(useOutlineChatStore.getState().getStreamingContent("a")).toBe("A内容")
+    store.setStreamingContent("a", "A状态")
+    store.setStreamingContent("b", "B状态")
+    expect(useOutlineChatStore.getState().streamingContents).toEqual({ a: "A状态", b: "B状态" })
+    expect(useOutlineChatStore.getState().getStreamingContent("a")).toBe("A状态")
     useOutlineChatStore.getState().clearStreamingContent("a")
-    expect(useOutlineChatStore.getState().streamingContents).toEqual({ b: "B内容" })
+    expect(useOutlineChatStore.getState().streamingContents).toEqual({ b: "B状态" })
   })
 
   it("后台完成显示未读，首次打开后只清除完成未读状态", () => {
@@ -149,7 +151,7 @@ describe("outline-chat-store", () => {
         surface: "ai-outline",
         createdAt: 10,
         stats: {
-          hits: 1, refreshed: 0, failures: 0,
+          cacheHits: 1, reloaded: 0, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
           stableTokens: 100, summaryTokens: 20, dynamicTokens: 30,
           candidateTokens: 300, estimatedSavedTokens: 150, estimatedSavedPercent: 50,
           expanded: false, providerCacheEnabled: true,
@@ -210,6 +212,32 @@ describe("outline-chat-store", () => {
       conversations: [], activeConversationId: null, pendingReferenceTokens: [], loaded: true,
     })
   })
+
+  it("切书后 reset 再 loadFromDisk 只加载新书会话，不残留旧书历史", async () => {
+    const { resetProjectStores } = await import("@/lib/reset-project-state")
+
+    useWikiStore.setState({ project: { id: "book-a", name: "书A", path: "C:/BookA" } })
+    useOutlineChatStore.setState({
+      conversations: [conversation("from-a")],
+      activeConversationId: "from-a",
+      loaded: true,
+    })
+
+    resetProjectStores()
+    useWikiStore.setState({ project: { id: "book-b", name: "书B", path: "C:/BookB" } })
+    fsMocks.readFile.mockResolvedValue(JSON.stringify({
+      conversations: [conversation("from-b")],
+      activeConversationId: "from-b",
+    }))
+
+    await useOutlineChatStore.getState().loadFromDisk()
+
+    const state = useOutlineChatStore.getState()
+    expect(fsMocks.readFile).toHaveBeenCalledWith("C:/BookB/.qmai/outline-chats.json")
+    expect(state.conversations.map((item) => item.id)).toEqual(["from-b"])
+    expect(state.activeConversationId).toBe("from-b")
+    expect(state.loaded).toBe(true)
+  })
   it("persists structured model content and reloads legacy messages", async () => {
     useWikiStore.setState({ project: { name: "??", path: "C:/Book" } })
     const request: OutlineWizardRequest = {
@@ -231,7 +259,7 @@ describe("outline-chat-store", () => {
           surface: "ai-outline",
           createdAt: 10,
           stats: {
-            hits: 1, refreshed: 0, failures: 0,
+            cacheHits: 1, reloaded: 0, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
             stableTokens: 100, summaryTokens: 20, dynamicTokens: 30,
             candidateTokens: 300, estimatedSavedTokens: 150, estimatedSavedPercent: 50,
             expanded: false, providerCacheEnabled: true,

@@ -1,7 +1,7 @@
-import { useRef, useEffect, useCallback, useState, useMemo, type CSSProperties } from "react"
+import { useRef, useEffect, useCallback, useState, useMemo, useDeferredValue, type CSSProperties } from "react"
 import { createPortal } from "react-dom"
 import { useTranslation } from "react-i18next"
-import { BookOpen, Plus, Trash2, MessageSquare, FileEdit, Drama, ListChecks, ChevronDown, Check, History, ArrowDown } from "lucide-react"
+import { BookOpen, Plus, Trash2, MessageSquare, ListChecks, ChevronDown, Check, History, ArrowDown } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { ChatMessage, StreamingMessage } from "./chat-message"
@@ -20,7 +20,6 @@ import { useShallow } from "zustand/react/shallow"
 import { useOutlineChatStore } from "@/stores/outline-chat-store"
 import { useWikiStore } from "@/stores/wiki-store"
 import { useStorySimulationStore } from "@/stores/story-simulation-store"
-import { DeAiSkillPicker } from "@/components/skill-library/de-ai-skill-picker"
 import { ReferenceInput, type InsertReferenceTokens } from "@/components/reference/ReferenceInput"
 import { ReferencePickerDialog } from "@/components/reference/ReferencePickerDialog"
 import { ConversationRunStatusIcon } from "@/components/common/conversation-run-status-icon"
@@ -39,9 +38,12 @@ import {
 } from "@/lib/reference/providers"
 import type { ReferenceToken } from "@/lib/reference/types"
 import { runAiChatSession } from "@/lib/agent/ai-chat-session"
+import {
+  RequiredToolFallbackError,
+  resolveRequiredToolsOnce,
+} from "@/lib/agent/required-tools-gate"
 import { runDraftReviewSkill } from "@/lib/agent/skills/draft-review-skill"
 import { useDraftReviewStore } from "@/stores/draft-review-store"
-import { shouldKeepAwakeForWriting, withWritingWakeLock } from "@/lib/writing-wake-lock"
 import { ToolRegistry } from "@/lib/agent/registry"
 import { registerAllBuiltInTools } from "@/lib/agent/tools"
 import {
@@ -60,7 +62,7 @@ import { useAgentConfig } from "@/hooks/use-agent-config"
 import { resolveContextPackTokenBudget } from "@/lib/context-budget"
 import { resolveChapterLengthSpec } from "@/lib/novel/deep-chapter-prompts"
 import { executeIngestWrites } from "@/lib/ingest"
-import { routeTask, buildTaskDirective, type TaskRouteResult } from "@/lib/novel/task-router"
+import { routeTask, buildTaskDirective, isChapterWritingIntent, type TaskRouteResult } from "@/lib/novel/task-router"
 import { writeFile, createDirectory, deleteFile } from "@/commands/fs"
 import {
   detectLastGeneratedChapterNumber,
@@ -71,7 +73,10 @@ import {
 } from "@/lib/novel/chapter-utils"
 import { buildDeAiSkillSystemPrompt, buildQmQuaiSystemPrompt, injectDeAiDirective } from "@/lib/novel/de-ai-adapter"
 import { loadEffectiveDeAiSkillSafely, resolveAvailableDeAiSkills } from "@/lib/novel/de-ai-skill-library"
-import { cleanGeneratedChapterContentWithTitle } from "@/lib/novel/chapter-content-cleanup"
+import {
+  cleanGeneratedChapterContentForDisplay,
+  cleanGeneratedChapterContentWithTitle,
+} from "@/lib/novel/chapter-content-cleanup"
 import { normalizePath } from "@/lib/path-utils"
 import { refreshProjectState } from "@/lib/project-refresh"
 import {
@@ -82,7 +87,7 @@ import {
   canCreateNewConversation,
   EMPTY_CONVERSATION_CREATE_REASON,
 } from "@/lib/conversation-create-guard"
-import { saveAiChatModel } from "@/lib/project-store"
+import { saveAiChatModel, saveAiWorkflowMode } from "@/lib/project-store"
 import {
   buildGoldenThreeChapterDirective,
   detectGoldenThreeChapterRequest,
@@ -99,7 +104,11 @@ import {
   extractContinueUnfinishedDeepChapterContext,
   stripContinueUnfinishedDeepChapterContext,
 } from "./chat-resume"
-import { getCopyableAssistantContent } from "@/lib/chat-copy-content"
+import {
+  getCopyableAssistantContent,
+  type CopyableToolCall,
+} from "@/lib/chat-copy-content"
+import { validateChapterBeforeSave } from "@/lib/novel/result-save-guard"
 import { decideChapterSaveStrategy, detectGeneratedTargetChapterNumber } from "@/lib/novel/chapter-save-strategy"
 import { loadBinding } from "@/lib/novel/story-simulation/framework-binding"
 import { loadFrameworks } from "@/lib/novel/story-simulation/framework-store"
@@ -118,10 +127,10 @@ import { runNovelPrePluginChain } from "@/lib/agent/novel-pre-plugin-chain"
 import { buildInitialContextTraceInfo } from "@/lib/agent/context-trace-builders"
 import { runPostWriteCheckAI } from "@/lib/agent/plugins/post-write-check-ai"
 import { buildSelectedSkillsPrompt } from "@/lib/agent/plugins/select-skills-plugin"
+import { collectExplicitSkills } from "@/lib/novel/skill-route-registry"
 import { buildResultProtocolTrace } from "@/lib/novel/result-parser"
 // import { getLoadedCategories, DATA_SOURCE_CATEGORY_LABELS } from "@/lib/novel/classification"
 // import { RetrievalStore } from "@/lib/novel/retrieval"
-// import { RetrievalStatusIndicator } from "@/components/novel/retrieval-status-indicator"
 // import { readFile as fsReadFile, writeFile as fsWriteFile, fileExists, listDirectory, createDirectory as fsCreateDirectory } from "@/commands/fs"
 // import { joinPath } from "@/lib/path-utils"
 // import type { AiCapability } from "@/lib/agent/capabilities/types"
@@ -130,14 +139,28 @@ import {
   buildContextHubSystemContent,
   buildSessionContextSummary,
   flattenContextHubSystemContent,
+  buildLlmRequestDiagnostics,
   getContextHub,
   persistContextHubProviderUsage,
   selectContextHistoryMessages,
   type ContextHubResult,
   type ContextIntent,
 } from "@/lib/context-hub"
+import { buildAgentHistoryMessages } from "@/lib/context-hub/chapter-body-injection"
+import {
+  buildContextUsageSnapshot,
+  calibrateContextUsageSnapshot,
+  composeLiveContextUsage,
+} from "@/lib/context-usage"
+import { toOpenAITools } from "@/lib/agent/tools-schema"
+import { getEffectiveMaxContextSize } from "@/lib/llm-providers"
+import { ContextUsageRing } from "@/components/chat/context-usage-ring"
 import { enqueueUserMemoryLearning } from "@/lib/user-memory/learning-service"
 import { recordLatestUserMemoryFeedback } from "@/lib/user-memory/feedback-service"
+import {
+  ensureSystemNotificationPermission,
+  notifyChapterWritingOutcome,
+} from "@/lib/system-notification"
 
 
 /* spec-test patterns */
@@ -190,12 +213,6 @@ function formatDate(timestamp: number): string {
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
   }
   return d.toLocaleDateString([], { month: "short", day: "numeric" })
-}
-
-export function getDeepChapterToggleButtonClass(enabled: boolean): string {
-  return enabled
-    ? "border-primary bg-primary text-primary-foreground shadow-sm hover:bg-primary/90 hover:text-primary-foreground"
-    : "text-muted-foreground hover:text-foreground"
 }
 
 export function getWorkflowModeButtonClass(active: boolean): string {
@@ -269,9 +286,15 @@ function buildWorkflowRouteActivityContent(
   ].join("\n")
 }
 
-function buildSelectedSkillsActivityContent(skills: UserSkill[] | undefined): string {
+function buildSelectedSkillsActivityContent(
+  skills: UserSkill[] | undefined,
+  missingSkillNames: string[] = [],
+): string {
+  const missingText = missingSkillNames.length > 0
+    ? `\n缺失或已禁用：${missingSkillNames.join("、")}。未强制启用。`
+    : ""
   if (!skills || skills.length === 0) {
-    return "本次未启用 Skill：当前任务、模式或阶段没有匹配到可用技能。"
+    return `本次未启用 Skill：当前任务、模式或阶段没有匹配到可用技能。${missingText}`
   }
   return skills
     .map((skill, index) => {
@@ -279,15 +302,15 @@ function buildSelectedSkillsActivityContent(skills: UserSkill[] | undefined): st
       const kindText = skill.kind.length > 0 ? skill.kind.join("、") : "未标注类型"
       return `${index + 1}. ${skill.name}｜阶段：${stageText}｜类型：${kindText}｜优先级：${skill.priority ?? 50}`
     })
-    .join("\n")
+    .join("\n") + missingText
 }
 
 function buildChatAgentSystemPrompt(options: {
   novelMode: boolean
   mode: "chat" | "ingest"
-  deepChapterEnabled: boolean
   chatEditModeEnabled: boolean
   aiWorkflowMode?: AiWorkflowMode
+  writingWebSearchEnabled?: boolean
   planExecuteEnabled?: boolean
   agentWritingSkills?: UserSkill[]
   projectName?: string
@@ -312,16 +335,29 @@ function buildChatAgentSystemPrompt(options: {
     lines.push("当前处于资料写入模式，用户可能希望把对话内容整理写入资料库。")
   }
   if (options.novelMode) {
-    lines.push("小说模式下，如果用户要求生成、续写或改写章节，只输出可直接放入章节库的正文。")
-    lines.push("章节生成、续写或改写任务的最终回复必须只包含章节正文，不要把工具读取过程、写作计划或执行过程展示给用户。")
-    lines.push("不要输出读取说明、执行总结、完成目标表格、章节结构、后续建议、引用来源或 Markdown 表格；章节标题和正文以外的内容都不要输出。")
+    const planPhase = Boolean(options.planExecuteEnabled) && options.aiWorkflowMode !== "fast"
+    if (planPhase) {
+      // 计划阶段与"只输出正文/必须调 run_chapter_workflow"互斥：同时注入
+      // 会让模型在两套矛盾指令之间随机选择，表现为跳过计划直接产出正文。
+      lines.push("当前处于章节计划阶段：本轮只输出章节创作计划并等待用户确认，禁止输出章节正文，禁止调用 run_chapter_workflow 等正文生成类工具。")
+    } else if (options.aiWorkflowMode === "fast") {
+      lines.push("小说模式下，如果用户要求生成、续写或改写章节，只输出可直接放入章节库的正文。")
+      lines.push("章节生成、续写或改写任务的最终回复必须只包含章节正文，不要把工具读取过程、写作计划或执行过程展示给用户。")
+      lines.push("不要输出读取说明、执行总结、完成目标表格、章节结构、后续建议、引用来源或 Markdown 表格；章节标题和正文以外的内容都不要输出。")
+    } else {
+      // 走工作流时正文由工具直接交付，再要求模型「只输出正文」会诱导它把
+      // 终稿复述一遍：既多花一次生成，又可能改坏已经定稿的正文。
+      lines.push("章节正文由 run_chapter_workflow 直接交付给用户，工具执行成功后本轮任务即结束。")
+      lines.push("禁止复述、改写、摘要或续写工具已交付的正文，也不要输出读取说明、执行总结、完成目标表格、章节结构、后续建议、引用来源或 Markdown 表格。")
+      lines.push("一次只处理一章：即使用户要求多章，也只调用一次 run_chapter_workflow，交付后结束并让用户再发下一章请求。")
+    }
     if (options.includeOutlineFindProtocol) {
       lines.push(buildOutlineFindProtocol(options.targetChapterNumber))
     }
     if (options.aiWorkflowMode === "fast") {
       lines.push("快速模式下可以读取必要上下文；除非用户明确要求使用工作流或 Skill，否则不要主动调用 run_chapter_workflow。")
-    } else {
-      lines.push("章节生成、续写、改写或润色应优先调用 run_chapter_workflow 工具。")
+    } else if (!planPhase) {
+      lines.push("章节生成、续写、改写或润色必须调用 run_chapter_workflow 工具；未调用前禁止输出章节终稿正文。")
     }
   }
   if (options.aiWorkflowMode) {
@@ -333,9 +369,15 @@ function buildChatAgentSystemPrompt(options: {
         lines.push("标准模式：读取上下文，生成任务书和正文初稿后直接完成，不做正文后审核。")
         break
       case "strict":
-        lines.push("严格模式：读取更完整上下文，执行更严格的审稿、返修和一致性检查。如果有外部搜索需求，必须使用 web_search 工具，不得声称已经搜索。未使用联网资料时，在回复末尾注明。")
+        lines.push("严格模式：读取更完整上下文，执行更严格的审稿、返修和一致性检查。")
         break
       }
+    if (
+      options.writingWebSearchEnabled
+      && options.aiWorkflowMode !== "fast"
+    ) {
+      lines.push("会联网搜索。如果有外部搜索需求，必须使用 web_search 工具，不得声称已经搜索。未使用联网资料时，在回复末尾注明。")
+    }
     if (options.planExecuteEnabled && options.aiWorkflowMode !== "fast") {
       lines.push(buildPlanExecutePolicyPrompt(options.aiWorkflowMode))
     }
@@ -389,6 +431,53 @@ const SIMULATION_INTENTS = new Set([
   "multi_agent_simulate",
   "character_interview",
 ])
+
+interface ChatSendOptions {
+  /** Internal recovery path for a failed mandatory chapter workflow. */
+  forceRequiredToolsImmediately?: boolean
+  /** Existing assistant bubble to reset and reuse instead of appending messages. */
+  retryAssistantMessageId?: string
+  /** Preserve the execution policy selected for the failed request. */
+  workflowMode?: AiWorkflowMode
+  planExecuteActive?: boolean
+}
+
+type ChatSend = (
+  text: string,
+  tokens?: ReferenceToken[],
+  displayText?: string,
+  planBlueprint?: string,
+  targetConversationId?: string,
+  options?: ChatSendOptions,
+) => Promise<void>
+
+function isRequiredChapterWorkflowFailure(error: Error | null): boolean {
+  if (!error) return false
+  if (error instanceof RequiredToolFallbackError) {
+    return error.toolName === "run_chapter_workflow"
+  }
+  // Preserve retryability when an Error crosses a serialization boundary.
+  return (
+    error.name === "RequiredToolFallbackError"
+    && error.message.includes("run_chapter_workflow")
+  )
+}
+
+function resetAssistantMessageForRequiredToolRetry(message: DisplayMessage): DisplayMessage {
+  return {
+    ...message,
+    content: "",
+    reasoning_content: "",
+    agentToolCalls: [],
+    agentStages: [],
+    isAgentRunning: true,
+    discarded: false,
+    references: undefined,
+    contextTrace: undefined,
+    contextHubSnapshot: undefined,
+    chapterRef: undefined,
+  }
+}
 
 function appendAgentChatMessages(conversationId: string, content: string, tokens: ReferenceToken[]) {
   const now = Date.now()
@@ -797,7 +886,6 @@ export function ChatPanel() {
   const isConversationStreaming = useChatStore((s) => s.isConversationStreaming)
   const conversations = useChatStore((s) => s.conversations)
   const setConversationInputDraft = useChatStore((s) => s.setConversationInputDraft)
-  const setConversationDeAiSkillId = useChatStore((s) => s.setConversationDeAiSkillId)
   const pendingReferenceTokens = useChatStore((s) => s.pendingReferenceTokens)
   const consumePendingReferenceTokens = useChatStore((s) => s.consumePendingReferenceTokens)
   const outlineConversations = useOutlineChatStore((s) => s.conversations)
@@ -837,7 +925,6 @@ export function ChatPanel() {
   const aiChatModel = useWikiStore((s) => s.aiChatModel)
   const setAiChatModel = useWikiStore((s) => s.setAiChatModel)
   const chatEditModeEnabled = useWikiStore((s) => s.chatEditModeEnabled)
-  const setChatEditModeEnabled = useWikiStore((s) => s.setChatEditModeEnabled)
   const selectedFile = useWikiStore((s) => s.selectedFile)
 
   const streamSessionGuardRef = useRef(createStreamSessionGuard())
@@ -851,6 +938,7 @@ export function ChatPanel() {
   const [chapterSaveStatus, setChapterSaveStatus] = useState<string>("")
   const [deAiSkillWarningMessage, setDeAiSkillWarningMessage] = useState<string>("")
   const aiWorkflowMode = useWikiStore((s) => s.aiWorkflowMode)
+  const writingWebSearchEnabled = useWikiStore((s) => s.novelConfig.writingWebSearchEnabled)
   const setAiWorkflowMode = useWikiStore((s) => s.setAiWorkflowMode)
   const [workflowModeDropdownOpen, setWorkflowModeDropdownOpen] = useState(false)
   const workflowModeTriggerRef = useRef<HTMLButtonElement>(null)
@@ -859,7 +947,6 @@ export function ChatPanel() {
   const planExecuteEnabled = useWikiStore((s) => s.planExecuteEnabled)
   const setPlanExecuteEnabled = useWikiStore((s) => s.setPlanExecuteEnabled)
   const [isSavingChapter, setIsSavingChapter] = useState(false)
-  const deepChapterEnabled = useWikiStore((s) => s.deepChapterEnabled)
   // 故事框架绑定状态
   const [activeBinding, setActiveBinding] = useState<{ binding: FrameworkBinding; framework: StoryFramework } | null>(null)
   const [fallbackReferenceText, setFallbackReferenceText] = useState("")
@@ -956,9 +1043,9 @@ export function ChatPanel() {
       buildChatAgentSystemPrompt({
         novelMode,
         mode,
-        deepChapterEnabled,
         chatEditModeEnabled,
         aiWorkflowMode,
+        writingWebSearchEnabled,
         planExecuteEnabled: aiWorkflowMode !== "fast" && planExecuteEnabled,
         projectName: project?.name,
         bindingTitle: activeBinding?.framework.title,
@@ -966,15 +1053,20 @@ export function ChatPanel() {
     [
       activeBinding?.framework.title,
       chatEditModeEnabled,
-      deepChapterEnabled,
       mode,
       novelMode,
       aiWorkflowMode,
+      writingWebSearchEnabled,
       planExecuteEnabled,
       project?.name,
     ],
   )
   // 存储用户最近确认的章节计划，供 run_chapter_workflow 兜底注入，不依赖模型是否自觉传参。
+  const selectedSkillsPromptRef = useRef("")
+  const getSelectedSkillsPrompt = useCallback(() => {
+    const value = selectedSkillsPromptRef.current.trim()
+    return value || undefined
+  }, [])
   const {
     config: agentConfig,
     registry: agentRegistry,
@@ -983,7 +1075,44 @@ export function ChatPanel() {
     skillConfig: agentSkillConfig,
     writingSkills: agentUserWritingSkills,
     mcpCapabilities: agentMcpCapabilities,
-  } = useAgentConfig(agentSystemPrompt)
+  } = useAgentConfig(agentSystemPrompt, undefined, getSelectedSkillsPrompt)
+  const deferredReferenceText = useDeferredValue(referenceText)
+  const liveContextUsage = useMemo(() => {
+    const historyMessages = selectContextHistoryMessages(
+      activeMessages.filter((message) => (
+        (message.role === "user" || message.role === "assistant")
+        && !message.discarded
+        && !message.isAgentRunning
+      )),
+      activeConversation?.contextSummary?.text,
+    )
+    const measuredAt = activeConversation?.lastContextUsage?.measuredAt ?? 0
+    const pendingToolResultTexts = activeMessages
+      .filter((message) => message.isAgentRunning)
+      .flatMap((message) => message.agentToolCalls ?? [])
+      .filter((call) => (
+        call.status === "done"
+        && typeof call.result === "string"
+        && call.result.trim().length > 0
+        && (call.finishedAt ?? 0) > measuredAt
+      ))
+      .map((call) => call.result)
+    return composeLiveContextUsage(activeConversation?.lastContextUsage, {
+      windowTokens: agentConfig?.llmConfig
+        ? getEffectiveMaxContextSize(agentConfig.llmConfig)
+        : undefined,
+      sessionSummaryText: activeConversation?.contextSummary?.text ?? "",
+      historyTexts: historyMessages.map((message) => message.content),
+      currentInput: deferredReferenceText,
+      pendingToolResultTexts,
+    })
+  }, [
+    activeConversation?.contextSummary?.text,
+    activeConversation?.lastContextUsage,
+    activeMessages,
+    agentConfig?.llmConfig,
+    deferredReferenceText,
+  ])
   const runChapterPlanSelfCheck = useCallback(async (planContent: string, contextPack?: ContextPack | null) => {
     const trimmedPlan = planContent.trim()
     if (!trimmedPlan) {
@@ -1060,7 +1189,7 @@ export function ChatPanel() {
   }>>({})
   const pendingChapterPlan = activeConversationId ? pendingChapterPlans[activeConversationId] : undefined
   const chapterPlanResolversRef = useRef<Record<string, (action: "confirm" | "skip" | "cancel" | { modify: string }) => void>>({})
-  const handleSendRef = useRef<(text: string, tokens?: ReferenceToken[], displayText?: string, planBlueprint?: string, targetConversationId?: string) => Promise<void>>(() => Promise.resolve())
+  const handleSendRef = useRef<ChatSend>(() => Promise.resolve())
   const lastWritingTaskRouteRef = useRef<Record<string, TaskRouteResult>>({})
 
   const closeChapterPlanDialog = useCallback(
@@ -1101,16 +1230,32 @@ export function ChatPanel() {
     }
   }, [closeChapterPlanDialog])
 
-  const handleSaveAsChapter = useCallback(async (content: string) => {
+  const handleSaveAsChapter = useCallback(async (
+    messageId: string,
+    content: string,
+    toolCalls?: CopyableToolCall[],
+  ) => {
     if (!project) return
     const pp = normalizePath(project.path)
     setIsSavingChapter(true)
     setChapterSaveStatus("")
     try {
+      const resolvedContent = getCopyableAssistantContent(content, { toolCalls })
+      const saveGuard = validateChapterBeforeSave(resolvedContent)
+      if (!saveGuard.ok) {
+        setChapterSaveStatus(saveGuard.message || "章节结果校验未通过，已取消保存")
+        return
+      }
+
       // 使用带标题提取的清理函数
       const { content: cleanedContent, title: extractedTitle } = cleanGeneratedChapterContentWithTitle(
-        getCopyableAssistantContent(content),
+        resolvedContent,
       )
+      if (!cleanedContent.trim()) {
+        setChapterSaveStatus("章节正文为空，已取消保存")
+        return
+      }
+
       const selectedChapterNumber = await readSelectedChapterNumberForFile(selectedFile)
       const generatedTargetChapterNumber = detectGeneratedTargetChapterNumber(extractedTitle ?? cleanedContent)
       const explicitTargetPath = generatedTargetChapterNumber ? await findChapterFileByNumber(pp, generatedTargetChapterNumber) : null
@@ -1150,6 +1295,11 @@ export function ChatPanel() {
       const chapterPath = `${chapterDir}/chapter-${String(targetChapterNumber).padStart(3, "0")}.md`
       const chapterMarkdown = buildDraftContent(targetChapterNumber, chapterTitle, cleanedContent)
       await writeFile(chapterPath, chapterMarkdown)
+      useChatStore.getState().setMessageChapterRef(messageId, {
+        chapterNumber: targetChapterNumber,
+        path: chapterPath,
+        savedAt: Date.now(),
+      })
       setChapterSaveStatus(`已保存为${chapterTitle}`)
       useWikiStore.getState().setSelectedFile(chapterPath)
       useWikiStore.getState().setFileContent(chapterMarkdown)
@@ -1184,15 +1334,13 @@ export function ChatPanel() {
   }, [activeConversationId])
 
   // Auto-scroll to bottom when messages change or streaming content updates
-  // But stop if user manually scrolled up
+  // But stop if user manually scrolled up. Use instant scroll — smooth fights the
+  // user wheel and stacks animations while tool/thinking updates fire rapidly.
   useEffect(() => {
     const container = scrollContainerRef.current
     if (!container) return
     if (!userScrolledUpRef.current) {
-      container.scrollTo({
-        top: container.scrollHeight,
-        behavior: "smooth",
-      })
+      container.scrollTop = container.scrollHeight
       lastScrollTopRef.current = container.scrollTop
     }
   }, [activeMessages, batchedStreamingContent])
@@ -1276,12 +1424,21 @@ export function ChatPanel() {
   // 切换会话时不再中断后台生成——每个会话独立运行
 
   const handleSend = useCallback(
-    async (text: string, tokens: ReferenceToken[] = [], displayText?: string, planBlueprint?: string, targetConversationId?: string) => {
+    async (
+      text: string,
+      tokens: ReferenceToken[] = [],
+      displayText?: string,
+      planBlueprint?: string,
+      targetConversationId?: string,
+      sendOptions?: ChatSendOptions,
+    ) => {
       const plainText = text.trim()
       const userVisibleText = (displayText ?? plainText).trim()
       const planExecutionFollowup = isChapterPlanExecutionFollowup(plainText)
-      const planExecuteActive =
-        aiWorkflowMode !== "fast" && planExecuteEnabled && !planExecutionFollowup
+      const sessionWorkflowMode = sendOptions?.workflowMode ?? aiWorkflowMode
+      const planExecuteActive = sendOptions?.planExecuteActive ?? (
+        sessionWorkflowMode !== "fast" && planExecuteEnabled && !planExecutionFollowup
+      )
       setDeAiSkillWarningMessage("")
       // 新一轮对话清空上一轮的章节保存提示，避免「已保存为第X章」残留在新消息下方
       setChapterSaveStatus("")
@@ -1294,12 +1451,12 @@ export function ChatPanel() {
         setDeAiSkillWarningMessage("请先打开一个项目")
         return
       }
-      if (!agentSupportsTools) {
-        setDeAiSkillWarningMessage("Agent 调度模型不支持工具调用，请更换小说设置中的默认模型")
-        return
-      }
       if (!agentSkillConfigLoaded || !agentConfig) {
-        setDeAiSkillWarningMessage("Agent配置仍在加载，请稍后重试")
+        setDeAiSkillWarningMessage(
+          !agentSupportsTools
+            ? "Agent 调度模型不支持工具调用，请更换小说设置中的默认模型"
+            : "Agent配置仍在加载，请稍后重试",
+        )
         return
       }
 
@@ -1310,10 +1467,45 @@ export function ChatPanel() {
       const capturedConvId = convId
       const storeState = useChatStore.getState()
       const activeConv = storeState.conversations.find((conversation) => conversation.id === capturedConvId)
+      if (
+        sendOptions?.retryAssistantMessageId
+        && storeState.runStates[capturedConvId]?.status === "running"
+      ) {
+        toast.info("该会话正在强制重试，请勿重复点击", {
+          dedupeKey: `required-workflow-retry-running:${capturedConvId}`,
+        })
+        return
+      }
+      const retryAssistantIndex = sendOptions?.retryAssistantMessageId
+        ? storeState.messages.findIndex((message) => message.id === sendOptions.retryAssistantMessageId)
+        : -1
+      const retryAssistantCandidate = retryAssistantIndex >= 0
+        ? storeState.messages[retryAssistantIndex]
+        : undefined
+      const retryAssistantMessage = retryAssistantCandidate
+        && retryAssistantCandidate.conversationId === capturedConvId
+        && retryAssistantCandidate.role === "assistant"
+        && !retryAssistantCandidate.isAgentRunning
+        && retryAssistantCandidate.content.includes("出错：")
+        ? retryAssistantCandidate
+        : undefined
+      const retryUserMessageId = retryAssistantMessage
+        ? [...storeState.messages.slice(0, retryAssistantIndex)].reverse().find((message) => (
+            message.conversationId === capturedConvId && message.role === "user"
+          ))?.id
+        : undefined
+      if (sendOptions?.retryAssistantMessageId && !retryAssistantMessage) {
+        toast.info("原失败消息已失效，无法强制重试", {
+          dedupeKey: `required-workflow-retry-stale:${capturedConvId}:${sendOptions.retryAssistantMessageId}`,
+        })
+        return
+      }
       const activeConvMessages = storeState.messages
         .filter((message) => (
           message.conversationId === capturedConvId &&
           (message.role === "user" || message.role === "assistant") &&
+          message.id !== sendOptions?.retryAssistantMessageId &&
+          message.id !== retryUserMessageId &&
           !message.discarded &&
           !message.isAgentRunning
         ))
@@ -1361,6 +1553,11 @@ export function ChatPanel() {
       const runId = crypto.randomUUID()
       if (!useChatStore.getState().startConversationRun(capturedConvId, runId)) {
         setDeAiSkillWarningMessage(concurrencyLimitReason)
+        if (sendOptions?.retryAssistantMessageId) {
+          toast.info(concurrencyLimitReason, {
+            dedupeKey: `required-workflow-retry-running:${capturedConvId}`,
+          })
+        }
         return
       }
 
@@ -1372,8 +1569,13 @@ export function ChatPanel() {
           )
         : undefined
 
-      const { assistantMessage } = appendAgentChatMessages(capturedConvId, userVisibleText || plainText, tokens)
-      if (!targetConversationId) {
+      const assistantMessage = retryAssistantMessage
+        ? resetAssistantMessageForRequiredToolRetry(retryAssistantMessage)
+        : appendAgentChatMessages(capturedConvId, userVisibleText || plainText, tokens).assistantMessage
+      if (retryAssistantMessage) {
+        updateAgentAssistantMessage(retryAssistantMessage.id, () => assistantMessage)
+      }
+      if (!targetConversationId && !retryAssistantMessage) {
         setConversationInputDraft(capturedConvId, "")
         setFallbackReferenceText("")
         setReferenceTokensByConversation((drafts) =>
@@ -1398,45 +1600,106 @@ export function ChatPanel() {
       let taskDirective = ""
       let goldenDirective = ""
       let prePluginResult: PrePluginChainResult | null = null
-      const shouldRunNovelPrePluginChain = novelMode && (aiWorkflowMode !== "fast" || planExecuteActive)
+      const shouldRunNovelPrePluginChain = novelMode && (sessionWorkflowMode !== "fast" || planExecuteActive)
+      const explicitSkills = collectExplicitSkills(
+        availableAgentSkills,
+        plainText,
+        tokens
+          .filter((token) => Boolean(token.skillId) || token.category === "skill")
+          .map((token) => ({ skillId: token.skillId, title: token.title })),
+      )
+      selectedSkillsPromptRef.current = ""
       void shouldRunNovelPrePluginChain
       let hasAgentError = false
       let lastAgentError = "生成失败"
+      let lastAgentErrorObject: Error | null = null
+      let accumulatedReasoningContent = ""
+      // 终结型工具（run_chapter_workflow）是否已直接交付正文。
+      let finalContentDelivered = false
 
       const markDone = (record?: AgentRunRecord) => {
-        updateAgentAssistantMessage(assistantMessage.id, (message) => ({
-          ...message,
-          content: message.content || record?.finalText || "Agent未返回内容。",
-          agentToolCalls: settleRunningAgentToolCalls(record?.toolCalls.length ? record.toolCalls : message.agentToolCalls),
-          agentStages: settleRunningAgentStages(message.agentStages, "done"),
-          references: (() => {
-            const existingReferences = message.references ?? []
-            const existingPaths = new Set(existingReferences.map((reference) => reference.path))
-            const agentReferences = agentToolCallsToMessageReferences(
-              settleRunningAgentToolCalls(record?.toolCalls.length ? record.toolCalls : message.agentToolCalls) ?? [],
-            ).filter((reference) => !existingPaths.has(reference.path))
-            return agentReferences.length > 0
-              ? [...existingReferences, ...agentReferences]
-              : message.references
-          })(),
-          contextTrace: contextTrace || message.contextTrace,
-          isAgentRunning: false,
-        }))
+        updateAgentAssistantMessage(assistantMessage.id, (message) => {
+          const settledTools = settleRunningAgentToolCalls(
+            record?.toolCalls.length ? record.toolCalls : message.agentToolCalls,
+          )
+          const rawContent = message.content || record?.finalText || "Agent未返回内容。"
+          const resolvedContent = getCopyableAssistantContent(rawContent, {
+            toolCalls: settledTools,
+          }) || rawContent
+          return {
+            ...message,
+            content: resolvedContent,
+            reasoning_content: accumulatedReasoningContent,
+            agentToolCalls: settledTools,
+            agentStages: settleRunningAgentStages(message.agentStages, "done"),
+            references: (() => {
+              const existingReferences = message.references ?? []
+              const existingPaths = new Set(existingReferences.map((reference) => reference.path))
+              const agentReferences = agentToolCallsToMessageReferences(
+                settledTools ?? [],
+              ).filter((reference) => !existingPaths.has(reference.path))
+              return agentReferences.length > 0
+                ? [...existingReferences, ...agentReferences]
+                : message.references
+            })(),
+            contextTrace: contextTrace || message.contextTrace,
+            isAgentRunning: false,
+          }
+        })
       }
 
       const markError = (error: Error) => {
         hasAgentError = true
         lastAgentError = error.message || "生成失败"
-        updateAgentAssistantMessage(assistantMessage.id, (message) => ({
-          ...message,
-          content: message.content
-            ? `${message.content}\n\n出错：${error.message}`
-            : `出错：${error.message}`,
-          agentToolCalls: settleRunningAgentToolCalls(message.agentToolCalls, "error"),
-          agentStages: settleRunningAgentStages(message.agentStages, "error"),
-          contextTrace: contextTrace || message.contextTrace,
-          isAgentRunning: false,
-        }))
+        lastAgentErrorObject = error
+        updateAgentAssistantMessage(assistantMessage.id, (message) => {
+          const settledTools = settleRunningAgentToolCalls(message.agentToolCalls, "error")
+          const rawContent = message.content ?? ""
+          const recoveredChapterBody = getCopyableAssistantContent(rawContent, {
+            toolCalls: settledTools,
+          })
+          const baseContent = recoveredChapterBody || rawContent.trim()
+          return {
+            ...message,
+            content: baseContent
+              ? `${baseContent}\n\n出错：${error.message}`
+              : `出错：${error.message}`,
+            reasoning_content: accumulatedReasoningContent,
+            agentToolCalls: settledTools,
+            agentStages: settleRunningAgentStages(message.agentStages, "error"),
+            contextTrace: contextTrace || message.contextTrace,
+            isAgentRunning: false,
+          }
+        })
+      }
+
+      const showRunErrorToast = (error: Error) => {
+        const action = isRequiredChapterWorkflowFailure(error)
+          ? {
+              label: "强制重试",
+              onClick: () => {
+                void handleSendRef.current(
+                  plainText,
+                  tokens,
+                  displayText,
+                  planBlueprint,
+                  capturedConvId,
+                  {
+                    forceRequiredToolsImmediately: true,
+                    retryAssistantMessageId: assistantMessage.id,
+                    workflowMode: sessionWorkflowMode,
+                    planExecuteActive,
+                  },
+                )
+              },
+            }
+          : undefined
+        toast.error(error.message || "生成失败", {
+          title: "AI 会话生成失败",
+          persistent: true,
+          dedupeKey: `chat-run-failed:${capturedConvId}:${error.message || "生成失败"}`,
+          ...(action ? { action } : {}),
+        })
       }
 
       const finishAgentSession = (callback?: () => void) => {
@@ -1475,9 +1738,9 @@ export function ChatPanel() {
       const sessionAgentSystemPrompt = buildChatAgentSystemPrompt({
         novelMode,
         mode,
-        deepChapterEnabled,
         chatEditModeEnabled,
-        aiWorkflowMode,
+        aiWorkflowMode: sessionWorkflowMode,
+        writingWebSearchEnabled,
         planExecuteEnabled: planExecuteActive,
         projectName: project?.name,
         bindingTitle: activeBinding?.framework.title,
@@ -1485,12 +1748,11 @@ export function ChatPanel() {
         // pre-plugin 会注入找纲协议；仅在不会跑 pre-plugin 的章节写作路径由这里注入一次
         includeOutlineFindProtocol:
           shouldIncludeOutlineFindProtocol(effectiveTaskRoute?.intent) &&
-          !(novelMode && (aiWorkflowMode !== "fast" || planExecuteActive)),
+          !(novelMode && (sessionWorkflowMode !== "fast" || planExecuteActive)),
       })
 
       if (novelMode && effectiveTaskRoute) {
         const contextHub = getContextHub(pp)
-        const novelConfig = useWikiStore.getState().novelConfig
         try {
           contextHubResult = await contextHub.prepare({
             projectPath: pp,
@@ -1508,7 +1770,6 @@ export function ChatPanel() {
               content: message.content,
             })),
             existingSummary: activeConv?.contextSummary,
-            tokenBudget: novelConfig.contextTokenBudget,
             maxContextSize: agentConfig.llmConfig.maxContextSize,
           })
           if (contextHubResult) {
@@ -1540,9 +1801,10 @@ export function ChatPanel() {
               novelMode,
               taskRoute: effectiveTaskRoute,
               effectiveTaskRoute,
-              aiWorkflowMode,
+              aiWorkflowMode: sessionWorkflowMode,
               planExecuteEnabled: planExecuteActive,
               availableSkills: availableAgentSkills,
+              selectedSkills: explicitSkills,
               mcpCapabilities: agentMcpCapabilities,
               selectedFile,
             },
@@ -1561,6 +1823,11 @@ export function ChatPanel() {
         effectiveTaskRoute = prePluginResult.effectiveTaskRoute ?? effectiveTaskRoute
         contextPack = prePluginResult.contextPack || null
       }
+      const sessionSelectedSkills = prePluginResult?.selectedSkills?.length
+        ? prePluginResult.selectedSkills
+        : explicitSkills
+      const sessionSkillsPrompt = buildSelectedSkillsPrompt(sessionSelectedSkills)
+      selectedSkillsPromptRef.current = sessionSkillsPrompt
 
       if (novelMode) {
         const now = Date.now()
@@ -1569,7 +1836,7 @@ export function ChatPanel() {
           stageId: "task_understanding",
           kind: "analysis",
           title: "当前执行路线",
-          content: buildWorkflowRouteActivityContent(aiWorkflowMode, planExecuteActive, effectiveTaskRoute),
+          content: buildWorkflowRouteActivityContent(sessionWorkflowMode, planExecuteActive, effectiveTaskRoute),
           timestamp: now,
         })
         const skillEvent = createAgentActivityEvent({
@@ -1577,7 +1844,10 @@ export function ChatPanel() {
           stageId: "capability_selection",
           kind: "skill_used",
           title: "本次启用 Skill",
-          content: buildSelectedSkillsActivityContent(prePluginResult?.selectedSkills),
+          content: buildSelectedSkillsActivityContent(
+            sessionSelectedSkills,
+            (prePluginResult?.missingSkillNames as string[] | undefined) ?? [],
+          ),
           timestamp: now + 1,
         })
         updateAgentAssistantMessage(assistantMessage.id, (message) => ({
@@ -1615,6 +1885,7 @@ export function ChatPanel() {
             characterStates: "",
             soulDoc: "",
             characterAuras: "",
+            storyFrameworkBinding: "",
             cognitionStates: "",
             foreshadowingStates: "",
             sectionBriefing: "",
@@ -1629,10 +1900,8 @@ export function ChatPanel() {
             nextChapterAdvice: "",
             revisionDirectives: "",
             }))
-            const novelConfig = useWikiStore.getState().novelConfig
             const budget = resolveContextPackTokenBudget({
               maxContextSize: agentConfig.llmConfig.maxContextSize,
-              contextTokenBudget: novelConfig.contextTokenBudget,
             })
             novelContextPrompt = [
               taskDirective,
@@ -1656,6 +1925,10 @@ export function ChatPanel() {
 
       const prePluginSystemPrompt = prePluginResult?.finalSystemPrompt?.trim()
       const prePluginSystemRulesPrompt = prePluginResult?.finalSystemRulesPrompt?.trim()
+      const stableSystemRulesPrompt = prePluginResult?.stableSystemRulesPrompt?.trim()
+      const dynamicSystemRulesPrompt = prePluginResult?.dynamicSystemRulesPrompt?.trim()
+      const hasSplitSystemRules = prePluginResult?.stableSystemRulesPrompt !== undefined
+        || prePluginResult?.dynamicSystemRulesPrompt !== undefined
       const baseSystemPrompt = [
         prePluginSystemPrompt || sessionAgentSystemPrompt,
         qmQuaiSystemPrompt ? `## QM-QUAI 技能\n${qmQuaiSystemPrompt}` : "",
@@ -1668,22 +1941,25 @@ export function ChatPanel() {
             "",
             "## 当前会话去AI味技能",
             buildDeAiSkillSystemPrompt(effectiveDeAiSkill.content),
-            (!prePluginSystemPrompt && prePluginResult?.selectedSkills && prePluginResult.selectedSkills.length > 0
-              ? `## 当前会话写作技能\n${buildSelectedSkillsPrompt(prePluginResult.selectedSkills)}`
+            (!prePluginSystemPrompt && sessionSelectedSkills.length > 0
+              ? `## 当前会话写作技能\n${sessionSkillsPrompt}`
               : ""),
           ].filter(Boolean).join("\n")
         : [
             baseSystemPrompt,
           ].filter(Boolean).join("\n")
-      const contextHubSoftwareRules = prePluginSystemRulesPrompt || sessionAgentSystemPrompt
+      const contextHubSoftwareRules = hasSplitSystemRules
+        ? (stableSystemRulesPrompt ?? "")
+        : (prePluginSystemRulesPrompt || sessionAgentSystemPrompt)
       const contextHubSystemContent = contextHubResult
         ? buildContextHubSystemContent(contextHubSoftwareRules, contextHubResult, [
+            dynamicSystemRulesPrompt ?? "",
             qmQuaiSystemPrompt ? `## QM-QUAI 技能\n${qmQuaiSystemPrompt}` : "",
-            prePluginSystemRulesPrompt ? "" : taskDirective,
+            prePluginSystemRulesPrompt || hasSplitSystemRules ? "" : taskDirective,
             goldenDirective,
-            prePluginSystemRulesPrompt ? "" : selectedSkillsPrompt,
-            !prePluginSystemRulesPrompt && prePluginResult?.selectedSkills?.length
-              ? `## 当前会话写作技能\n${buildSelectedSkillsPrompt(prePluginResult.selectedSkills)}`
+            prePluginSystemRulesPrompt || hasSplitSystemRules ? "" : selectedSkillsPrompt,
+            !prePluginSystemRulesPrompt && !hasSplitSystemRules && sessionSelectedSkills.length > 0
+              ? `## 当前会话写作技能\n${sessionSkillsPrompt}`
               : "",
           ])
         : null
@@ -1696,15 +1972,20 @@ export function ChatPanel() {
       const userContent = !effectiveDeAiSkill && deAiMode
         ? injectDeAiDirective(rawUserContent, deAiMode)
         : rawUserContent
+      const readChapterToolAvailable = !prePluginResult?.enabledToolNames
+        || prePluginResult.enabledToolNames.includes("read_chapter")
+      const historyForModel = selectContextHistoryMessages(
+        activeConvMessages,
+        contextHubResult?.sessionSummary,
+      )
+      const historyMessages = await buildAgentHistoryMessages(historyForModel, {
+        projectPath: pp,
+        novelMode,
+        readChapterToolAvailable,
+      })
       const agentMessages: AgentMessage[] = [
         { role: "system", content: contextHubSystemContent ?? effectiveSystemPrompt },
-        ...selectContextHistoryMessages(
-          activeConvMessages,
-          contextHubResult?.sessionSummary,
-        ).map((message) => ({
-          role: message.role,
-          content: message.content,
-        } satisfies AgentMessage)),
+        ...historyMessages,
         { role: "user", content: userContent },
       ]
       const sessionRegistry = new ToolRegistry()
@@ -1729,35 +2010,77 @@ export function ChatPanel() {
           ],
         })
       }
-      if (planBlueprint) {
-        const workflowTool = agentRegistry.get("run_chapter_workflow")
-        if (workflowTool) {
-          sessionRegistry.register({
-            ...workflowTool,
-            execute: (params, signal, context) => workflowTool.execute({
-              ...params,
-              planBlueprint: typeof params.planBlueprint === "string" && params.planBlueprint.trim()
-                ? params.planBlueprint
-                : planBlueprint,
-            }, signal, context),
-          })
-        }
+      const workflowTool = agentRegistry.get("run_chapter_workflow")
+      if (workflowTool) {
+        sessionRegistry.register({
+          ...workflowTool,
+          execute: (params, signal, context) => workflowTool.execute({
+            ...params,
+            workflowMode: sessionWorkflowMode,
+            ...(planBlueprint
+              ? {
+                  planBlueprint: typeof params.planBlueprint === "string" && params.planBlueprint.trim()
+                    ? params.planBlueprint
+                    : planBlueprint,
+                }
+              : {}),
+          }, signal, context),
+        })
       }
 
       try {
-        const keepAwake = shouldKeepAwakeForWriting({
+        if (isChapterWritingIntent(effectiveTaskRoute?.intent)) {
+          void ensureSystemNotificationPermission()
+        }
+        const requiredToolsOnce = resolveRequiredToolsOnce({
           novelMode,
           intent: effectiveTaskRoute?.intent,
+          mode: sessionWorkflowMode,
           planExecuteActive,
+          enabledToolNames: prePluginResult?.enabledToolNames,
         })
-        const record = await withWritingWakeLock(keepAwake, () => runAiChatSession({
+        // 计划阶段硬管控：不依赖任务路由/pre-plugin 是否命中，直接从本轮可用
+        // 工具中移除正文生成与写入类工具（模型的 tools 广告和文本工具调用解析
+        // 都以 config.tools 为准），从根上阻止模型跳过计划直接产出正文。
+        const sessionTools = planExecuteActive
+          ? agentConfig.tools.filter(
+              (tool) => tool.name !== "run_chapter_workflow" && tool.category !== "write",
+            )
+          : agentConfig.tools
+        const advertisedTools = prePluginResult?.enabledToolNames
+          ? sessionTools.filter((tool) => prePluginResult.enabledToolNames!.includes(tool.name))
+          : sessionTools
+        const usageSnapshotBase = buildContextUsageSnapshot({
+          windowTokens: getEffectiveMaxContextSize(agentConfig.llmConfig),
+          softwareRules: contextHubResult
+            ? [contextHubSoftwareRules, dynamicSystemRulesPrompt].filter(Boolean).join("\n\n")
+            : systemPromptForConfig,
+          toolDefinitionsJson: JSON.stringify(toOpenAITools(advertisedTools)),
+          stableTokens: contextHubResult?.stats.stableTokens,
+          summaryTokens: contextHubResult?.stats.summaryTokens,
+          dynamicTokens: contextHubResult?.stats.dynamicTokens,
+          historyTexts: historyMessages.map((message) => (
+            typeof message.content === "string"
+              ? message.content
+              : message.content.map((block) => block.type === "text" ? block.text : "").join("")
+          )),
+          currentInput: userContent,
+        })
+        // Seed this turn's baseline so the ring can grow with tool reads before the first usage report.
+        useChatStore.getState().setConversationContextUsage(capturedConvId, usageSnapshotBase)
+        const record = await runAiChatSession({
           userMessage: plainText,
           projectPath,
           agentConfig: {
             ...agentConfig,
+            tools: sessionTools,
             systemPrompt: systemPromptForConfig,
             projectPath,
             taskGoal: plainText,
+            ...(requiredToolsOnce ? { requiredToolsOnce } : {}),
+            ...(sendOptions?.forceRequiredToolsImmediately
+              ? { forceRequiredToolsImmediately: true }
+              : {}),
             requestOverrides: {
               ...agentConfig.requestOverrides,
               userMemorySurface: "ai-chat",
@@ -1772,11 +2095,24 @@ export function ChatPanel() {
           callbacks: {
             onText: (chunk: string) => {
               if (!streamSessionGuardRef.current.isActive(capturedConvId, sessionId)) return
+              if (finalContentDelivered) {
+                // 交付后模型仍在输出（例如工具报错后续轮），以模型新内容为准，
+                // 否则会把已交付正文和模型输出拼成两份。
+                finalContentDelivered = false
+                useChatStore.getState().setStreamingContent("", capturedConvId)
+                updateAgentAssistantMessage(assistantMessage.id, (message) => ({
+                  ...message,
+                  content: "",
+                }))
+              }
               appendStreamToken(chunk, capturedConvId)
               updateAgentAssistantMessage(assistantMessage.id, (message) => ({
                 ...message,
                 content: message.content + chunk,
               }))
+            },
+            onReasoningToken: (chunk: string) => {
+              accumulatedReasoningContent += chunk
             },
               onToolEvent: (event) => {
                 if (contextTrace) {
@@ -1797,12 +2133,32 @@ export function ChatPanel() {
                   agentStages: applyAgentActivityEvent(message.agentStages, event),
                 }))
               },
+              // 章节工作流直接交付终稿：正文立刻落到气泡，不再等外层模型复述。
+              onFinalContent: (body: string) => {
+                if (!streamSessionGuardRef.current.isActive(capturedConvId, sessionId)) return
+                const display = cleanGeneratedChapterContentForDisplay(body)
+                if (!display) return
+                finalContentDelivered = true
+                useChatStore.getState().setStreamingContent(display, capturedConvId)
+                updateAgentAssistantMessage(assistantMessage.id, (message) => ({
+                  ...message,
+                  content: display,
+                }))
+              },
+              onUsage: (usage) => {
+                if (!streamSessionGuardRef.current.isActive(capturedConvId, sessionId)) return
+                useChatStore.getState().setConversationContextUsage(
+                  capturedConvId,
+                  calibrateContextUsageSnapshot(usageSnapshotBase, usage),
+                )
+              },
               onDone: () => {
               if (!streamSessionGuardRef.current.isActive(capturedConvId, sessionId)) return
               const finalContent = useChatStore.getState().streamingContents[capturedConvId] ?? ""
               updateAgentAssistantMessage(assistantMessage.id, (message) => ({
                 ...message,
                 content: finalContent,
+                reasoning_content: accumulatedReasoningContent,
                 isAgentRunning: false,
               }))
             },
@@ -1812,17 +2168,37 @@ export function ChatPanel() {
               markError(error)
             },
           },
-        }))
+        })
 
         if (controller.signal.aborted) return
         if (!streamSessionGuardRef.current.isActive(capturedConvId, sessionId)) return
-        if (contextHubResult && record.usage) {
+        useChatStore.getState().setConversationContextUsage(
+          capturedConvId,
+          calibrateContextUsageSnapshot(
+            usageSnapshotBase,
+            record.lastRequestUsage ?? record.usage,
+          ),
+        )
+        if (contextHubResult && (record.usage || record.requestTraces?.length)) {
           try {
             const contextHubSnapshot = await persistContextHubProviderUsage(
               getContextHub(pp),
               assistantMessage.id,
               contextHubResult,
-              record.usage,
+              record.lastRequestUsage ?? record.usage,
+              {
+                memoryDecision: record.userMemoryDecision,
+                requestDiagnostics: buildLlmRequestDiagnostics(
+                  record.usage,
+                  Math.max(1, record.roundsUsed || 1),
+                  {
+                    requests: record.requestTraces,
+                    omittedRequestCount: record.omittedRequestTraceCount,
+                    requestCountAvailable: record.providerRequestCountAvailable,
+                    usageScope: record.usageAggregationScope,
+                  },
+                ),
+              },
             )
             if (contextHubSnapshot) {
               updateAgentAssistantMessage(assistantMessage.id, (message) => ({
@@ -1834,22 +2210,70 @@ export function ChatPanel() {
             console.warn("供应商缓存用量快照保存失败，继续保留本地缓存统计：", error)
           }
         }
+        // 计划模式：markDone/getCopyableAssistantContent 会重写消息内容
+        // （剥掉 HTML 注释等隐藏块），先捕获原始文本供后续计划提取使用，
+        // 避免 `<!-- chapter_plan -->` 标记在提取前就被剥掉。
+        const rawAssistantContentForPlan = planExecuteActive
+          ? useChatStore.getState().messages.find((m) => m.id === assistantMessage.id)?.content
+            || record.finalText
+            || ""
+          : ""
+        if (contextTrace && effectiveTaskRoute && record.requiredToolDiagnostics) {
+          const diagnosticTraceInfo = buildInitialContextTraceInfo(effectiveTaskRoute, prePluginResult, {
+            workflowMode: sessionWorkflowMode,
+            contextHub: contextHubResult?.stats,
+          })
+          contextTrace = setContextInfo(contextTrace, {
+            ...diagnosticTraceInfo,
+            requiredToolDiagnostics: record.requiredToolDiagnostics,
+          })
+        }
+        if (hasAgentError && contextTrace) {
+          contextTrace = finishTrace(contextTrace, "error", lastAgentError)
+          updateAgentAssistantMessage(assistantMessage.id, (message) => ({
+            ...message,
+            contextTrace,
+          }))
+        }
         finishAgentSession(() => {
           if (!hasAgentError) {
             if (contextTrace && effectiveTaskRoute) {
               const traceInfo = buildInitialContextTraceInfo(effectiveTaskRoute, prePluginResult, {
-                workflowMode: aiWorkflowMode,
+                workflowMode: sessionWorkflowMode,
                 contextHub: contextHubResult?.stats,
               })
-              contextTrace = setContextInfo(contextTrace, traceInfo)
+              contextTrace = setContextInfo(contextTrace, {
+                ...traceInfo,
+                ...(record.requiredToolDiagnostics
+                  ? { requiredToolDiagnostics: record.requiredToolDiagnostics }
+                  : {}),
+              })
               const storeStateForValidation = useChatStore.getState()
               const lastAssistantForValidation = storeStateForValidation.messages.find(
                 (m) => m.id === assistantMessage.id && m.role === "assistant",
               )
-              const finalContent = lastAssistantForValidation?.content ?? ""
+              const rawFinalContent = lastAssistantForValidation?.content ?? ""
+              const resolvedFinalContent = getCopyableAssistantContent(rawFinalContent, {
+                toolCalls: lastAssistantForValidation?.agentToolCalls ?? record.toolCalls,
+              }) || rawFinalContent
+              if (
+                resolvedFinalContent
+                && resolvedFinalContent !== rawFinalContent
+              ) {
+                updateAgentAssistantMessage(assistantMessage.id, (message) => ({
+                  ...message,
+                  content: resolvedFinalContent,
+                }))
+              }
+              const finalContent = resolvedFinalContent
+              let chapterProtocolValid = false
               if (finalContent) {
                 const protocolTrace = buildResultProtocolTrace("chapter", finalContent)
-                contextTrace = setContextInfo(contextTrace, { ...traceInfo, resultProtocol: protocolTrace })
+                chapterProtocolValid = protocolTrace.valid
+                contextTrace = setContextInfo(contextTrace, {
+                  ...contextTrace.contextInfo!,
+                  resultProtocol: protocolTrace,
+                })
               }
               // === Stage D: 写后剧情自检 ===
               // 仅对 write_chapter / continue_chapter 任务触发，避免对普通对话误触发
@@ -1858,9 +2282,10 @@ export function ChatPanel() {
                 effectiveTaskRoute.intent === "continue_chapter"
               ) {
                 const chapterContent = finalContent
-                // 排除含 chapter_plan 标记的内容（计划本身不是正文）与空内容
+                // 排除含 chapter_plan 标记的内容（计划本身不是正文）与空内容；
+                // 短完成句等未通过章节协议的结果也不进入自检/草稿校验。
                 const hasChapterPlanMarker = chapterContent.includes("chapter_plan")
-                if (chapterContent && !hasChapterPlanMarker) {
+                if (chapterContent && !hasChapterPlanMarker && chapterProtocolValid) {
                   void (async () => {
                     try {
                       const result = await runPostWriteCheckAI({
@@ -1883,7 +2308,7 @@ export function ChatPanel() {
                 }
                 // === Stage E: 草稿校验与修复（硬偏差） ===
                 // 仅在已打开项目时触发；未打开项目时跳过（避免空路径调用 skill）
-                if (chapterContent && !hasChapterPlanMarker && projectPath) {
+                if (chapterContent && !hasChapterPlanMarker && chapterProtocolValid && projectPath) {
                   const draftChapterNumber = effectiveTaskRoute.chapterNumber ?? 0
                   void (async () => {
                     try {
@@ -1932,7 +2357,7 @@ export function ChatPanel() {
             capturedConvId,
             buildSessionContextSummary({
               messages: completedMessages,
-              dependencies: contextHubResult.dependencies,
+              dependencyFingerprint: contextHubResult.dependencyStamp.fingerprint,
             }),
           )
         }
@@ -1947,10 +2372,12 @@ export function ChatPanel() {
         }
         if (hasAgentError) {
           useChatStore.getState().failConversationRun(capturedConvId, lastAgentError, runId)
-          toast.error(lastAgentError, {
-            title: "AI 会话生成失败",
-            persistent: true,
-            dedupeKey: `chat-run-failed:${capturedConvId}:${lastAgentError}`,
+          showRunErrorToast(lastAgentErrorObject ?? new Error(lastAgentError))
+          void notifyChapterWritingOutcome({
+            intent: effectiveTaskRoute?.intent,
+            ok: false,
+            chapterNumber: effectiveTaskRoute?.chapterNumber,
+            error: lastAgentError,
           })
         } else {
           useChatStore.getState().finishConversationRun(
@@ -1959,12 +2386,15 @@ export function ChatPanel() {
             runId,
           )
         }
+        let chapterWritingPlanOnly = false
         if (!hasAgentError && planExecuteActive) {
           const storeState = useChatStore.getState()
           const lastAssistant = storeState.messages.find(
             (m) => m.id === assistantMessage.id && m.role === "assistant",
           )
-          const fullContent = lastAssistant?.content || record.finalText || ""
+          // 优先用重写前捕获的原始文本：markDone 会剥掉 HTML 注释，
+          // 只有原始文本还保留 `<!-- chapter_plan -->` 标记。
+          const fullContent = rawAssistantContentForPlan || lastAssistant?.content || record.finalText || ""
           // 诊断日志：帮助定位"计划弹窗有时不出现"问题
           const hasMarker = fullContent.includes("<!-- chapter_plan -->")
           console.info("[PlanExecute] 检查计划提取", {
@@ -1974,7 +2404,16 @@ export function ChatPanel() {
             messageContentLength: lastAssistant?.content?.length ?? 0,
             recordFinalTextLength: record.finalText?.length ?? 0,
           })
+          // 兜底：标记与关键词启发式都失败但确实有内容时，把整段回复
+          // 当作计划弹窗（用户可修改/跳过），替代静默不弹窗。仅对写作类
+          // 请求（或路由未识别的请求）生效，避免普通问答被误当计划。
+          const planFallbackEligible =
+            !effectiveTaskRoute || WRITING_INTENTS.has(effectiveTaskRoute.intent)
           const extracted = extractChapterPlan(fullContent)
+            ?? (planFallbackEligible && fullContent.trim()
+              ? { plan: fullContent.trim(), body: "" }
+              : null)
+          chapterWritingPlanOnly = Boolean(extracted) || hasMarker
           if (extracted) {
             console.info("[PlanExecute] 计划提取成功，弹出确认对话框", {
               planLength: extracted.plan.length,
@@ -2010,10 +2449,19 @@ export function ChatPanel() {
             })
           }
         }
+        if (!hasAgentError) {
+          void notifyChapterWritingOutcome({
+            intent: effectiveTaskRoute?.intent,
+            planOnly: chapterWritingPlanOnly,
+            ok: true,
+            chapterNumber: effectiveTaskRoute?.chapterNumber,
+          })
+        }
       } catch (error) {
         if (controller.signal.aborted) return
         if (!streamSessionGuardRef.current.isActive(capturedConvId, sessionId)) return
-        const errorMessage = error instanceof Error ? error.message : String(error)
+        const resolvedError = error instanceof Error ? error : new Error(String(error))
+        const errorMessage = resolvedError.message
         const partialContent = useChatStore.getState().streamingContents[capturedConvId] ?? ""
         finishAgentSession(() => {
           if (partialContent) {
@@ -2024,13 +2472,15 @@ export function ChatPanel() {
             }))
           }
           if (contextTrace) contextTrace = finishTrace(contextTrace, "error", errorMessage)
-          markError(error instanceof Error ? error : new Error(String(error)))
+          markError(resolvedError)
         })
         useChatStore.getState().failConversationRun(capturedConvId, errorMessage, runId)
-        toast.error(errorMessage, {
-          title: "AI 会话生成失败",
-          persistent: true,
-          dedupeKey: `chat-run-failed:${capturedConvId}:${errorMessage}`,
+        showRunErrorToast(resolvedError)
+        void notifyChapterWritingOutcome({
+          intent: effectiveTaskRoute?.intent,
+          ok: false,
+          chapterNumber: effectiveTaskRoute?.chapterNumber,
+          error: errorMessage,
         })
       }
     },
@@ -2049,7 +2499,6 @@ export function ChatPanel() {
       chatEditModeEnabled,
       clearStreaming,
       createConversation,
-      deepChapterEnabled,
       maxHistoryMessages,
       mode,
       novelMode,
@@ -2268,15 +2717,6 @@ export function ChatPanel() {
             <div className="mb-2 flex items-center justify-between gap-2">
               <TooltipProvider delay={200}>
                 <div className="flex min-w-0 items-center gap-2 overflow-x-auto">
-                  <DeAiSkillPicker
-                    value={activeConversation?.selectedDeAiSkillId}
-                    buttonLabel="技能库"
-                    showLibraryShortcut
-                    onChange={(skillId) => {
-                      const convId = useChatStore.getState().activeConversationId
-                      if (convId) setConversationDeAiSkillId(convId, skillId)
-                    }}
-                  />
                   {novelMode && (
                     <>
                       <div className="relative">
@@ -2323,6 +2763,7 @@ export function ChatPanel() {
                                   className="flex w-full items-start gap-2 rounded-sm px-3 py-2 text-left hover:bg-accent"
                                   onClick={() => {
                                     setAiWorkflowMode(mode)
+                                    void saveAiWorkflowMode(mode)
                                     setWorkflowModeDropdownOpen(false)
                                   }}
                                 >
@@ -2378,67 +2819,6 @@ export function ChatPanel() {
                             : "开启后，本次写作会先创建计划，等待确认后再执行；可与标准、严格模式组合使用。"}
                         </TooltipContent>
                       </Tooltip>
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={(
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon"
-                              aria-pressed={chatEditModeEnabled}
-                              className={chatEditModeEnabled ? "border-amber-500 bg-amber-50 text-amber-900 hover:bg-amber-100" : ""}
-                              onClick={() => setChatEditModeEnabled(!chatEditModeEnabled)}
-                              title="编辑章节"
-                              aria-label="编辑章节"
-                            />
-                          )}
-                        >
-                          <FileEdit className="h-4 w-4" />
-                        </TooltipTrigger>
-                        <TooltipContent side="top" className="max-w-xs leading-5">
-                          开启后，AI会话会读取当前章节或识别到的章节范围进行修改，并在写回前自动备份原内容。
-                        </TooltipContent>
-                      </Tooltip>
-                      <Tooltip>
-                        <TooltipTrigger
-                          render={(
-                            <button
-                              type="button"
-                              onClick={() => setActiveView("storySimulation")}
-                              className={`flex h-8 shrink-0 items-center gap-1 rounded-full border px-2.5 text-xs transition-colors ${
-                                activeBinding
-                                  ? "border-purple-300 bg-purple-50 text-purple-700 hover:bg-purple-100"
-                                  : "border-border text-muted-foreground hover:bg-accent hover:text-foreground"
-                              }`}
-                            >
-                              <Drama className="h-3.5 w-3.5" />
-                              <span className="max-w-[100px] truncate">
-                                {activeBinding
-                                  ? activeBinding.framework.shortTitle || activeBinding.framework.title
-                                  : "故事框架"}
-                              </span>
-                            </button>
-                          )}
-                        />
-                        <TooltipContent side="top" className="max-w-xs leading-5">
-                          {activeBinding ? (
-                            <>
-                              <div className="font-medium">已绑定故事框架</div>
-                              <div className="mt-1 text-xs opacity-80">
-                                {activeBinding.framework.title}
-                              </div>
-                              <div className="mt-1 text-xs opacity-70">
-                                目标章节数：{activeBinding.binding.targetChapterCount}章
-                              </div>
-                              <div className="mt-1 text-xs opacity-70">
-                                点击可进入剧情推演室管理
-                              </div>
-                            </>
-                          ) : (
-                            <>未绑定故事框架，点击进入剧情推演室创建</>
-                          )}
-                        </TooltipContent>
-                      </Tooltip>
                     </>
                   )}
                 </div>
@@ -2452,6 +2832,12 @@ export function ChatPanel() {
               submitDisabled={concurrencyFull}
               submitDisabledReason={concurrencyFull ? concurrencyLimitReason : undefined}
               onStop={handleStop}
+              leftFooterControls={
+                <ContextUsageRing
+                  usage={liveContextUsage}
+                  onCreateConversation={() => createConversation()}
+                />
+              }
               rightControls={
                 <ChatModelSelector
                   value={aiChatModel}

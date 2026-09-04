@@ -7,18 +7,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 const outlineModelPreferenceMocks = vi.hoisted(() => ({
   saveAiOutlineModel: vi.fn(async (_modelId: string) => {}),
+  saveOutlineWorkflowMode: vi.fn(async (_mode: string) => {}),
 }))
 
 vi.mock("@/lib/project-store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/project-store")>()),
   saveAiOutlineModel: outlineModelPreferenceMocks.saveAiOutlineModel,
+  saveOutlineWorkflowMode: outlineModelPreferenceMocks.saveOutlineWorkflowMode,
 }))
 
 import { outlineConversationRunRegistry } from "@/lib/conversation-run-registry"
 import { AgentRunner } from "@/lib/agent/runner"
 import { toast } from "@/lib/toast"
 import { useWikiStore } from "@/stores/wiki-store"
-import { buildOutlineAgentSystemPrompt, OutlineChatPanel } from "./outline-chat-panel"
+import {
+  buildOutlineAgentSystemPrompt,
+  filterOutlineGeneratedContent,
+  OutlineChatPanel,
+} from "./outline-chat-panel"
 import {
   useOutlineChatStore,
   type OutlineChatConversation,
@@ -29,6 +35,18 @@ import type { ContextHubSnapshotRef } from "@/lib/context-hub/types"
 
 const source = readFileSync(resolve(__dirname, "outline-chat-panel.tsx"), "utf8")
 const outlineSectionConfigsSource = readFileSync(resolve(__dirname, "../../lib/novel/outline-section-configs.ts"), "utf8")
+
+const GEMINI_OUTLINE_THOUGHT_DUMP = [
+  "I'm currently focused on defining the project scope and following the \"去 AI 味\" skill instructions.",
+  "",
+  "**Examining the Narrative Details**",
+  "",
+  "I'm now diving deep into analyzing the source text and identifying critical plot points.",
+  "",
+  "**Analyzing the Conflict's Dynamics**",
+  "",
+  "I've been mapping out the escalating conflict and the characters' motivations.",
+].join("\n")
 
 const mountedRoots: Array<{ container: HTMLDivElement; root: Root }> = []
 
@@ -99,9 +117,12 @@ beforeEach(() => {
     providerConfigs: { openai: { apiKey: "test-key", enabled: true, savedModels: [{ id: "gpt-4o", model: "gpt-4o", name: "GPT-4o", createdAt: 1 }] } },
     aiChatModel: "gpt-4o",
     aiOutlineModel: "",
+    outlineWorkflowMode: "standard",
   })
   outlineModelPreferenceMocks.saveAiOutlineModel.mockReset()
   outlineModelPreferenceMocks.saveAiOutlineModel.mockResolvedValue(undefined)
+  outlineModelPreferenceMocks.saveOutlineWorkflowMode.mockReset()
+  outlineModelPreferenceMocks.saveOutlineWorkflowMode.mockResolvedValue(undefined)
 })
 
 afterEach(async () => {
@@ -117,7 +138,68 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
+describe("AI 大纲完整结果过滤", () => {
+  it("把 Gemini 普通文本思考摘要识别为无正文", () => {
+    expect(filterOutlineGeneratedContent(GEMINI_OUTLINE_THOUGHT_DUMP)).toEqual({
+      content: "",
+      reasoningOnly: true,
+    })
+  })
+
+  it("只移除前置思考摘要并保留后续大纲正文", () => {
+    const output = filterOutlineGeneratedContent([
+      GEMINI_OUTLINE_THOUGHT_DUMP,
+      "",
+      "# 第27章 地下乱战",
+      "",
+      "## 本章目标",
+      "沈渊必须在增援抵达前夺下中枢。",
+    ].join("\n"))
+
+    expect(output.reasoningOnly).toBe(false)
+    expect(output.content).toContain("# 第27章 地下乱战")
+    expect(output.content).not.toContain("Examining the Narrative Details")
+  })
+})
+
 describe("OutlineChatPanel controls", () => {
+
+  it("上下文圆环使用 AI 大纲选中模型的窗口而不是全局模型窗口", async () => {
+    useWikiStore.setState({
+      llmConfig: {
+        ...useWikiStore.getState().llmConfig,
+        provider: "openai",
+        apiKey: "test-key",
+        model: "gpt-4o",
+        maxContextSize: 204_800,
+      },
+      aiOutlineModel: "openai/gpt-4o",
+      providerConfigs: {
+        openai: {
+          apiKey: "test-key",
+          enabled: true,
+          maxContextSize: 409_600,
+          savedModels: [{ id: "gpt-4o", model: "gpt-4o", name: "GPT-4o", createdAt: 1 }],
+        },
+      },
+    })
+    setOutlineConversations([{
+      ...conversation(),
+      lastContextUsage: {
+        windowTokens: 204_800,
+        totalTokens: 100_000,
+        measuredAt: 1,
+        estimated: false,
+        segments: [{ key: "dynamicContext", tokens: 100_000 }],
+      },
+    }], "outline-active")
+
+    const container = await renderOutlineChatPanel()
+    const ring = container.querySelector<HTMLButtonElement>('[aria-label="上下文用量"]')
+
+    expect(ring).not.toBeNull()
+    expect(ring?.textContent).toBe("24")
+  })
 
   it("在 AI 大纲回复下方独立显示上下文中控摘要", async () => {
     const contextHubSnapshot: ContextHubSnapshotRef = {
@@ -125,9 +207,7 @@ describe("OutlineChatPanel controls", () => {
       surface: "ai-outline",
       createdAt: 10,
       stats: {
-        hits: 3,
-        refreshed: 2,
-        failures: 0,
+        cacheHits: 3, reloaded: 2, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
         stableTokens: 1200,
         summaryTokens: 60,
         dynamicTokens: 420,
@@ -148,7 +228,9 @@ describe("OutlineChatPanel controls", () => {
     const container = await renderOutlineChatPanel()
 
     expect(container.textContent).toContain("上下文中控")
-    expect(container.textContent).toContain("本轮缓存事件：命中 3，刷新 2，失败 0")
+    expect(container.textContent).toContain("本次命中 3 项")
+    expect(container.textContent).toContain("命中率 60%")
+    expect(container.textContent).toContain("节省约 1,320 Token")
   })
 
   it.each([
@@ -270,7 +352,7 @@ describe("OutlineChatPanel controls", () => {
     expect(toastSpy).toHaveBeenCalledWith("发送失败，推荐操作已恢复，请稍后重试。", expect.objectContaining({ dedupeKey: expect.any(String) }))
   })
 
-  it("停止大纲生成时保留部分内容并清理运行状态", async () => {
+  it("停止大纲生成时清理运行状态提示且不把状态提示写入消息", async () => {
     const controller = new AbortController()
     outlineConversationRunRegistry.register("outline-active", controller)
     setOutlineConversations([conversation([{
@@ -279,7 +361,7 @@ describe("OutlineChatPanel controls", () => {
       content: "",
       isAgentRunning: true,
     }])], "outline-active", {
-      streamingContents: { "outline-active": "部分大纲" },
+      streamingContents: { "outline-active": "正在运行：世界观 Agent" },
       runStates: {
         "outline-active": { status: "running", updatedAt: 200, runId: "outline-run" },
       },
@@ -292,6 +374,8 @@ describe("OutlineChatPanel controls", () => {
     expect(statusIcon?.hasAttribute("data-slot")).toBe(false)
     expect(container.textContent).not.toContain("\u6b63\u5728\u751f\u6210...")
     expect(container.querySelector(".animate-pulse.rounded-md.border.bg-sky-50")).toBeNull()
+    // 运行状态提示以独立状态行展示
+    expect(container.textContent).toContain("正在运行：世界观 Agent")
 
     const stopButton = container.querySelector<HTMLButtonElement>('[aria-label="停止生成"]')
     expect(stopButton).not.toBeNull()
@@ -304,15 +388,15 @@ describe("OutlineChatPanel controls", () => {
     expect(controller.signal.aborted).toBe(true)
     expect(state.runStates["outline-active"]?.status).toBe("idle")
     expect(state.streamingContents["outline-active"]).toBeUndefined()
+    // 状态提示不会被当成内容写入消息；已生成内容由生成流程 catch 分支收尾
     expect(stoppedConversation?.messages).toEqual([expect.objectContaining({
       id: "assistant-running",
       role: "assistant",
-      content: "部分大纲",
-      isAgentRunning: false,
+      content: "",
     })])
   })
 
-  it("停止无部分内容的大纲生成时删除助手占位消息", async () => {
+  it("停止无部分内容的大纲生成时保留助手占位消息，由生成流程收尾", async () => {
     const controller = new AbortController()
     outlineConversationRunRegistry.register("outline-active", controller)
     setOutlineConversations([conversation([{
@@ -338,7 +422,10 @@ describe("OutlineChatPanel controls", () => {
     expect(controller.signal.aborted).toBe(true)
     expect(state.runStates["outline-active"]?.status).toBe("idle")
     expect(state.streamingContents["outline-active"]).toBeUndefined()
-    expect(stoppedConversation?.messages).toEqual([])
+    // 不再删除占位消息：AgentRunner 整轮结束才回调文本，停止瞬间可能已有
+    // 未送达的内容，改由 handleSend 的 catch 分支统一落盘或写停止占位。
+    expect(stoppedConversation?.messages).toHaveLength(1)
+    expect(stoppedConversation?.messages[0]?.id).toBe("assistant-running-empty")
   })
 
   it("根据当前大纲会话的已发送用户消息实时控制新建按钮", async () => {
@@ -414,6 +501,52 @@ describe("OutlineChatPanel controls", () => {
     expect(source).not.toContain("conversations.map((conv) => (")
   })
 
+  it("标准菜单生成补 forceRefresh，收尾把工具过程留在对话里", () => {
+    expect(source).toContain("intentPhase: \"intent_analysis\"")
+    expect(source).toContain("forceRefresh: true")
+    expect(source).toContain("workflowMode: outlineMode")
+    expect(source).toContain("intentPhase: options.intentPhase")
+    expect(source).toContain("标准工作流必须把工具过程留在对话里")
+    expect(source).toContain("message.agentToolCalls?.length ? message.agentToolCalls : hiddenToolCalls")
+    expect(source).toContain("shouldShowToolProcess")
+    expect(source).toContain("historyPlan.showToolProcess")
+  })
+
+  it("标准模式对话工作流用多 Agent 同款卡片，不改成真正的多 Agent", () => {
+    expect(source).toContain("OutlineStandardWorkflowPanel")
+    expect(source).toContain("shouldUseOutlineStandardWorkflowCard")
+    expect(source).toContain("useStandardWorkflowCard")
+    expect(source).toContain("msg.multiAgentRun ? null")
+    expect(source).toContain("isRunning={Boolean(msg.isAgentRunning)}")
+    expect(source).not.toContain("enableMultiAgent: true")
+    expect(source).toContain("enableMultiAgent: !fastMode")
+  })
+
+  it("上下文复用重算历史计划时仍带上标准工作流过程标志", () => {
+    expect(source).toContain("summaryInSystem: true")
+    expect(source).toContain("workflowMode: outlineMode")
+    expect(source).toContain("intentPhase: options.intentPhase")
+    expect(source).toContain("enableMultiAgent,")
+  })
+
+  it("顶栏会话 chips 保底可见，阶段徽章不和会话列表抢宽度", () => {
+    expect(source).toContain("min-w-[72px]")
+    expect(source).toContain("topConversations.length > 0")
+    expect(source).toContain("暂无大纲对话")
+    const chipsBlockStart = source.indexOf("{topConversations.length > 0 ? (")
+    const chipsBlock = source.slice(chipsBlockStart, source.indexOf("qmai-outline-history-button"))
+    expect(chipsBlock).toContain("意图分析中")
+    expect(chipsBlock).toContain("outlineWorkflowStage !== \"idle\"")
+    expect(chipsBlockStart).toBeGreaterThan(-1)
+  })
+
+  it("有活跃大纲会话时顶栏显示会话而不是空状态", async () => {
+    setOutlineConversations([conversation()], "outline-active")
+    const container = await renderOutlineChatPanel()
+    expect(container.textContent).toContain("测试大纲会话")
+    expect(container.textContent).not.toContain("暂无大纲对话")
+  })
+
   it("provides one-click clearing for outline conversation history", () => {
     expect(source).toContain('aria-label="一键清理会话历史"')
     expect(source).toContain("requestClearHistory")
@@ -437,7 +570,7 @@ describe("OutlineChatPanel controls", () => {
     expect(source).toContain("InsertReferenceTokens")
     expect(source).toContain("outlineReferenceTokens")
     expect(source).toContain("onAtTrigger={() => setReferencePickerOpen(true)}")
-    expect(source).toContain("onSubmit={handleSend}")
+    expect(source).toContain("onSubmit={handleDirectSubmit}")
     expect(source).not.toContain("<ChatInput")
     expect(source).not.toContain('from "@/components/chat/chat-input"')
   })
@@ -476,6 +609,26 @@ describe("OutlineChatPanel controls", () => {
     expect(source).toContain("请优先使用工具读取引用内容")
   })
 
+  it("hides internal prompts and legacy intent handoff bubbles without removing model history", async () => {
+    setOutlineConversations([conversation([
+      { id: "u1", role: "user", content: "把236章大纲补充详细" },
+      { id: "a1", role: "assistant", content: "意图明确" },
+      {
+        id: "u2",
+        role: "user",
+        content: "请按「AI大纲生成工作流」生成「章节细纲」。\n## PRD 3.1 主流程要求\n禁止再次输出 intent_clarity",
+      },
+      { id: "u3", role: "user", content: "✓ 意图明确（章节细纲），开始生成..." },
+      { id: "a2", role: "assistant", content: "# 第236章章纲" },
+    ])], "outline-active")
+
+    const container = await renderOutlineChatPanel()
+    expect(container.textContent).toContain("把236章大纲补充详细")
+    expect(container.textContent).toContain("第236章章纲")
+    expect(container.textContent).not.toContain("PRD 3.1 主流程要求")
+    expect(container.textContent).not.toContain("✓ 意图明确")
+  })
+
   it("routes outline chat sends through AgentRunner with built-in tools", () => {
     expect(source).toContain("AgentRunner")
     expect(source).toContain("buildAgentConfig")
@@ -494,12 +647,16 @@ describe("OutlineChatPanel controls", () => {
     expect(source).toContain("message.agentToolCalls?.length ? message.agentToolCalls : hiddenToolCalls")
   })
 
-  it("uses an outline-only tool set that cannot write chapters or memory", () => {
+  it("uses an outline-only tool set that cannot write chapters, memory, or outline nodes", () => {
     expect(source).toContain("OUTLINE_CHAT_DISABLED_TOOLS")
     expect(source).toContain('"write_chapter"')
     expect(source).toContain('"write_memory"')
-    expect(source).toContain("disabledTools: OUTLINE_CHAT_DISABLED_TOOLS")
-    expect(source).toContain("需要保存大纲时只能使用 write_outline_node")
+    expect(source).toContain('"write_outline_node"')
+    expect(source).toContain("disabledTools: mergeDisabledTools(")
+    expect(source).toContain("OUTLINE_CHAT_DISABLED_TOOLS,")
+    expect(source).toContain("禁止调用 write_outline_node")
+    expect(source).toContain("用户确认后才写入文件")
+    expect(source).toContain("content 字段强制要求")
     expect(source).toContain("核心事件不少于6条")
     expect(source).toContain("用户确认前不得生成完整文件")
   })
@@ -530,7 +687,7 @@ describe("OutlineChatPanel controls", () => {
   it("将 AI 大纲上下文摘要持久化到会话字段而不是组件内存缓存", () => {
     expect(source).toContain("contextSummary:")
     expect(source).toContain("buildSessionContextSummary")
-    expect(source).toContain("dependencies: contextHubResult?.dependencies")
+    expect(source).toContain("dependencyFingerprint: contextHubResult?.dependencyStamp.fingerprint")
     // 上下文摘要已通过 setConversationContextSummary 持久化到会话字段
     expect(source).toContain("setConversationContextSummary")
     expect(source).not.toContain("contextSummaryByConversation")
@@ -573,8 +730,193 @@ describe("OutlineChatPanel controls", () => {
     expect(source).toContain("最后再生成大纲建议")
   })
 
+  it("主发送完整结果仅含 Gemini 思考摘要时关闭 reasoning 重试一次", async () => {
+    useWikiStore.setState({
+      outlineWorkflowMode: "fast",
+      llmConfig: {
+        ...useWikiStore.getState().llmConfig,
+        reasoning: { mode: "high" },
+      },
+    })
+    const finalOutline = "# 第27章 地下乱战\n\n## 本章目标\n沈渊必须在增援抵达前夺下中枢。"
+    const runSpy = vi.spyOn(AgentRunner.prototype, "run").mockImplementation(async (config, _registry, _messages, callbacks) => {
+      const text = runSpy.mock.calls.length === 1 ? GEMINI_OUTLINE_THOUGHT_DUMP : finalOutline
+      callbacks.onText(text)
+      callbacks.onDone()
+      return { toolCalls: [], roundsUsed: 1, finalText: text }
+    })
+    setOutlineConversations([conversation()], "outline-active")
+    const container = await renderOutlineChatPanel()
+    const input = container.querySelector<HTMLTextAreaElement>('[aria-label="引用输入框"]')
+
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set
+      setValue?.call(input, "说明第27章的剧情安排")
+      input?.dispatchEvent(new Event("input", { bubbles: true }))
+      input?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (runSpy.mock.calls.length === 2 && useOutlineChatStore.getState().runStates["outline-active"]?.status !== "running") break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+
+    expect(runSpy).toHaveBeenCalledTimes(2)
+    expect(runSpy.mock.calls[1]?.[0].requestOverrides?.reasoning).toEqual({ mode: "off" })
+    const assistant = useOutlineChatStore.getState().conversations[0].messages.findLast((message) => message.role === "assistant")
+    expect(assistant?.content).toContain("沈渊必须在增援抵达前夺下中枢")
+    expect(assistant?.content).not.toContain("Examining the Narrative Details")
+  })
+
+  it("停止主发送时不会把已流出的 Gemini 思考摘要保存在消息中", async () => {
+    useWikiStore.setState({ outlineWorkflowMode: "fast" })
+    const runSpy = vi.spyOn(AgentRunner.prototype, "run").mockImplementation(async (_config, _registry, _messages, callbacks) => {
+      callbacks.onText(GEMINI_OUTLINE_THOUGHT_DUMP)
+      throw new Error("aborted")
+    })
+    setOutlineConversations([conversation()], "outline-active")
+    const container = await renderOutlineChatPanel()
+    const input = container.querySelector<HTMLTextAreaElement>('[aria-label="引用输入框"]')
+
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set
+      setValue?.call(input, "说明当前剧情")
+      input?.dispatchEvent(new Event("input", { bubbles: true }))
+      input?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (runSpy.mock.calls.length === 1 && useOutlineChatStore.getState().runStates["outline-active"]?.status !== "running") break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+
+    const assistant = useOutlineChatStore.getState().conversations[0].messages.findLast((message) => message.role === "assistant")
+    expect(assistant?.content).toBe("已停止生成。")
+    expect(assistant?.content).not.toContain("Examining the Narrative Details")
+  })
+
+  it("直接章纲完善请求按意图分析和正文生成两阶段执行，并保留原请求与引用", async () => {
+    const reference = {
+      id: "chapter-outline-236",
+      category: "outline" as const,
+      title: "第236章-远洋投送",
+      displayTitle: "第236章-远洋投送",
+      path: "章纲/第236章-远洋投送.md",
+    }
+    const calls: Array<{ system: string; user: string }> = []
+    vi.spyOn(AgentRunner.prototype, "run").mockImplementation(async (_config, _registry, messages, callbacks) => {
+      const system = agentMessageContentText(messages.find((message) => message.role === "system")?.content ?? "")
+      const user = agentMessageContentText(messages.findLast((message) => message.role === "user")?.content ?? "")
+      calls.push({ system, user })
+      const text = system.includes("本轮阶段：意图分析")
+        ? `<!-- intent_clarity -->\n{"clarity":"clear","module":"章节细纲","analysis":"范围明确","detectedScope":"第236章","missingItems":[],"options":[],"question":""}\n<!-- /intent_clarity -->`
+        : "# 第236章 远洋投送\n\n## 本章目标\n完善远洋投送细节。"
+      callbacks.onText(text)
+      callbacks.onDone()
+      return { toolCalls: [], roundsUsed: 1, finalText: text }
+    })
+    setOutlineConversations([conversation()], "outline-active", { pendingReferenceTokens: [reference] })
+    const container = await renderOutlineChatPanel()
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
+    const input = container.querySelector<HTMLTextAreaElement>('[aria-label="引用输入框"]')
+    expect(input).not.toBeNull()
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set
+      setValue?.call(input, "把236章大纲补充详细")
+      input?.dispatchEvent(new Event("input", { bubbles: true }))
+      input?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (calls.length >= 2 && useOutlineChatStore.getState().runStates["outline-active"]?.status !== "running") break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+
+    expect(calls).toHaveLength(2)
+    expect(calls[0].system).toContain("本轮阶段：意图分析")
+    expect(calls[0].system).toContain("<!-- /intent_clarity -->")
+    expect(calls[1].system).toContain("本轮阶段：正文生成")
+    expect(calls[1].system).toContain("禁止再次输出 intent_clarity")
+    expect(calls[1].user).toContain("把236章大纲补充详细")
+    expect(calls[1].user).toContain("第236章-远洋投送")
+    const current = useOutlineChatStore.getState().conversations[0]
+    expect(current.messages.findLast((message) => message.role === "assistant")?.content).toContain("完善远洋投送细节")
+  })
+
+  it("needs_input 停在推荐选项，不自动进入正文生成", async () => {
+    const protocolText = `<!-- intent_clarity -->\n{"clarity":"needs_input","module":"章节细纲","analysis":"范围不足","detectedScope":"","missingItems":["章节范围"],"options":[{"id":"A","label":"生成最近章节","description":"最近5章"},{"id":"D","label":"自定义","description":"自行说明"}],"question":"请确认章节范围"}\n<!-- /intent_clarity -->`
+    const runSpy = vi.spyOn(AgentRunner.prototype, "run").mockImplementation(async (_config, _registry, _messages, callbacks) => {
+      callbacks.onText(protocolText)
+      callbacks.onDone()
+      return { toolCalls: [], roundsUsed: 1, finalText: protocolText }
+    })
+    setOutlineConversations([conversation()], "outline-active")
+    const container = await renderOutlineChatPanel()
+    const input = container.querySelector<HTMLTextAreaElement>('[aria-label="引用输入框"]')
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set
+      setValue?.call(input, "补充章节大纲")
+      input?.dispatchEvent(new Event("input", { bubbles: true }))
+      input?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (runSpy.mock.calls.length === 1 && useOutlineChatStore.getState().runStates["outline-active"]?.status !== "running") break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+
+    expect(runSpy).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain("请确认章节范围")
+    expect(container.textContent).toContain("生成最近章节")
+    expect(useOutlineChatStore.getState().conversations[0].messages.findLast((message) => message.role === "assistant")?.intentClarityResult?.clarity).toBe("needs_input")
+  })
+
+  it("历史未闭合 status clear 消息只显示手动继续生成，不在加载时调用模型", async () => {
+    let sentSystem = ""
+    let sentUser = ""
+    const runSpy = vi.spyOn(AgentRunner.prototype, "run").mockImplementation(async (_config, _registry, messages, callbacks) => {
+      sentSystem = agentMessageContentText(messages.find((message) => message.role === "system")?.content ?? "")
+      sentUser = agentMessageContentText(messages.findLast((message) => message.role === "user")?.content ?? "")
+      const text = "# 第236章\n\n## 本章目标\n补全远洋投送。"
+      callbacks.onText(text)
+      callbacks.onDone()
+      return { toolCalls: [], roundsUsed: 1, finalText: text }
+    })
+    setOutlineConversations([conversation([
+      { id: "u236", role: "user", content: "把236章大纲补充详细" },
+      { id: "a236", role: "assistant", content: '<!-- intent_clarity -->\n{"status":"clear","intent":"完善第236章章纲","target":"章纲/第236章.md","scope":"第236章"}' },
+    ])], "outline-active")
+    const container = await renderOutlineChatPanel()
+
+    expect(container.textContent).toContain("继续生成")
+    expect(container.textContent).not.toContain('"status":"clear"')
+    expect(Array.from(container.querySelectorAll("button")).some((button) => button.textContent?.includes("保存为大纲"))).toBe(false)
+    expect(runSpy).not.toHaveBeenCalled()
+
+    const continueButton = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+      .find((button) => button.textContent?.includes("继续生成"))
+    await act(async () => {
+      continueButton?.click()
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (runSpy.mock.calls.length === 1 && useOutlineChatStore.getState().runStates["outline-active"]?.status !== "running") break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+    expect(runSpy).toHaveBeenCalledTimes(1)
+    expect(sentSystem).toContain("本轮阶段：正文生成")
+    expect(sentUser).toContain("把236章大纲补充详细")
+    expect(useOutlineChatStore.getState().conversations[0].messages.at(-1)?.content).toContain("补全远洋投送")
+  })
+
+  it("无效意图 JSON 显示协议错误且不提供保存入口", async () => {
+    setOutlineConversations([conversation([
+      { id: "u-invalid", role: "user", content: "完善章纲" },
+      { id: "a-invalid", role: "assistant", content: '<!-- intent_clarity -->\n{"clarity":"clear"' },
+    ])], "outline-active")
+    const container = await renderOutlineChatPanel()
+
+    expect(container.textContent).toContain("意图分析格式无效，尚未开始生成")
+    expect(container.querySelector('[role="alert"]')).not.toBeNull()
+    expect(Array.from(container.querySelectorAll("button")).some((button) => button.textContent?.includes("保存为大纲"))).toBe(false)
+  })
+
   it("routes every outline generation menu item through the PRD 3.1 content workflow", () => {
-    expect(source).toContain("buildOutlineSectionGenerationPrompt")
     expect(source).toContain("## AI大纲生成工作流")
     expect(source).toContain("提取请求关键词")
     expect(source).toContain("识别用户意图")
@@ -628,9 +970,178 @@ describe("OutlineChatPanel controls", () => {
     expect(source).toContain("runSubAgent: async (subAgentPlan)")
     expect(source).toContain("runSingleAgentFallback")
     expect(source).toContain("mergeResults")
-    expect(source).toContain("enableMultiAgent: true")
+    expect(source).toContain("enableMultiAgent: !fastMode")
+    expect(source).toContain('intentPhase: "generation"')
     expect(source).toContain("多 Agent 并行生成")
     expect(source).toContain("自动回退为单 Agent")
+  })
+
+  it("快速模式系统提示去掉工作流强制段，仍保留保存协议和 Markdown 约束", () => {
+    const prompt = buildOutlineAgentSystemPrompt({ projectName: "测试项目", mode: "fast" })
+
+    expect(prompt).not.toContain("## AI大纲生成工作流")
+    expect(prompt).not.toContain("## 意图清晰度分析阶段")
+    expect(prompt).not.toContain("## AI大纲固定分析流程")
+    expect(prompt).toContain("outlineSaveRequest")
+    expect(prompt).toContain("Markdown 格式约束：结构化资料使用一级标题")
+    expect(prompt).toContain("像普通对话一样直接出结果")
+    expect(prompt).not.toContain("必须按 PRD 3.1 主流程执行")
+    expect(prompt).not.toContain("先提出最少必要澄清问题")
+  })
+
+  it("标准模式系统提示仍包含固定分析流程和生成工作流", () => {
+    const prompt = buildOutlineAgentSystemPrompt({ projectName: "测试项目", mode: "standard" })
+
+    expect(prompt).toContain("## AI大纲固定分析流程")
+    expect(prompt).toContain("## AI大纲生成工作流")
+    expect(prompt).toContain("## 意图清晰度分析阶段")
+    expect(prompt).toContain("outlineSaveRequest")
+    expect(prompt).toContain("必须按 PRD 3.1 主流程执行")
+    expect(prompt).toContain("先提出最少必要澄清问题")
+  })
+
+  it("快速模式源码跳过意图分析和多 Agent，人物小传不再降级为 analysis 预算", () => {
+    expect(source).toContain('outlineWorkflowMode === "fast"')
+    expect(source).toContain("enableMultiAgent = Boolean(options.enableMultiAgent) && outlineMode !== \"fast\"")
+    expect(source).toContain("outlineMode !== \"fast\"")
+    expect(source).toMatch(/const charRun = await runOutlineAgentOnce\([\s\S]{0,400}budgetStage: "generation"/)
+    expect(source).not.toMatch(/const charRun = await runOutlineAgentOnce\([\s\S]{0,400}budgetStage: "analysis"/)
+    expect(source).toContain('budgetStage: "generation"')
+    expect(source).toContain("intentPhase === \"intent_analysis\"")
+    expect(source).toContain('? "analysis"')
+    expect(source).toContain(': "generation"')
+  })
+
+  it("截断残稿不会自动弹出保存确认", () => {
+    expect(source).toContain("!deliverableTruncated")
+    expect(source).toContain("isOutlineOutputTruncated")
+    expect(source).toMatch(/if \(intentProtocol\.kind === "none" && !intentProtocolError && !deliverableTruncated\)/)
+    expect(source).toContain("handleAutoSaveOutlineRequests(capturedConvId, finalContent, isCurrentRun)")
+    expect(source).toContain("isSaveableOutlineDeliverable")
+    expect(source).toContain("生成完成后自动保存")
+    expect(source).toContain("if (isOutlineOutputTruncated(charRun.error)) deliverableTruncated = true")
+    expect(source).toContain("if (isOutlineOutputTruncated(subRun.error)) deliverableTruncated = true")
+    expect(source).toContain("if (agentError && !isOutlineOutputTruncated(agentError)) throw agentError")
+    expect(source).toContain("if (mergeError && !isOutlineOutputTruncated(mergeError)) throw mergeError")
+  })
+
+  it("快速向导不把多 Agent 计划写进用户消息", () => {
+    expect(source).toContain('buildOutlineWizardPrompt(request, { mode: "fast" })')
+    expect(source).toContain("buildOutlineWizardMultiAgentPrompt(request)")
+  })
+
+  it("AI 大纲输入区默认标准模式，下拉可切换到快速", async () => {
+    Object.defineProperty(HTMLElement.prototype, "getBoundingClientRect", {
+      configurable: true,
+      value: () => ({
+        x: 10,
+        y: 10,
+        top: 400,
+        left: 20,
+        bottom: 432,
+        right: 120,
+        width: 80,
+        height: 32,
+        toJSON: () => ({}),
+      }),
+    })
+    setOutlineConversations([conversation()], "outline-active")
+    const container = await renderOutlineChatPanel()
+    const trigger = container.querySelector<HTMLButtonElement>('[aria-label="AI 大纲执行模式"]')
+    expect(trigger).not.toBeNull()
+    expect(trigger?.textContent).toContain("标准")
+    expect(container.textContent).toContain("再交给 AI 分析和追问")
+
+    await act(async () => {
+      trigger?.click()
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+      await new Promise((resolve) => requestAnimationFrame(resolve))
+    })
+
+    const fastOption = Array.from(document.body.querySelectorAll<HTMLButtonElement>("button"))
+      .find((button) => button.getAttribute("role") === "option" && button.textContent?.includes("快速"))
+    expect(fastOption).toBeDefined()
+    await act(async () => {
+      fastOption?.click()
+    })
+
+    expect(useWikiStore.getState().outlineWorkflowMode).toBe("fast")
+    expect(outlineModelPreferenceMocks.saveOutlineWorkflowMode).toHaveBeenCalledWith("fast")
+    expect(container.querySelector('[aria-label="AI 大纲执行模式"]')?.textContent).toContain("快速")
+    expect(container.textContent).toContain("直接生成大纲正文")
+    expect(container.textContent).not.toContain("再交给 AI 分析和追问")
+  })
+
+  it("快速模式自由输入跳过意图分析，直接单轮生成", async () => {
+    useWikiStore.setState({ outlineWorkflowMode: "fast" })
+    const calls: Array<{ system: string; user: string }> = []
+    vi.spyOn(AgentRunner.prototype, "run").mockImplementation(async (_config, _registry, messages, callbacks) => {
+      const system = agentMessageContentText(messages.find((message) => message.role === "system")?.content ?? "")
+      const user = agentMessageContentText(messages.findLast((message) => message.role === "user")?.content ?? "")
+      calls.push({ system, user })
+      const text = "# 第236章 远洋投送\n\n## 本章目标\n完善远洋投送细节。"
+      callbacks.onText(text)
+      callbacks.onDone()
+      return { toolCalls: [], roundsUsed: 1, finalText: text }
+    })
+    setOutlineConversations([conversation()], "outline-active")
+    const container = await renderOutlineChatPanel()
+    const input = container.querySelector<HTMLTextAreaElement>('[aria-label="引用输入框"]')
+    expect(input).not.toBeNull()
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set
+      setValue?.call(input, "把236章大纲补充详细")
+      input?.dispatchEvent(new Event("input", { bubbles: true }))
+      input?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (calls.length >= 1 && useOutlineChatStore.getState().runStates["outline-active"]?.status !== "running") break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0].system).not.toContain("本轮阶段：意图分析")
+    expect(calls[0].system).toContain("像普通对话一样直接出结果")
+    expect(calls[0].user).toContain("把236章大纲补充详细")
+  })
+
+  it("单 Agent 输出被截断时不自动弹出保存确认", async () => {
+    useWikiStore.setState({ outlineWorkflowMode: "fast" })
+    const body = "# 总纲\n\n## 核心设定\n残稿"
+    const text = `${body}\n\n\`\`\`json\n${JSON.stringify({
+      outlineSaveRequest: {
+        targetFolder: "大纲",
+        fileName: "总纲.md",
+        fileType: "outline",
+        writeMode: "create",
+        referencedSkills: [],
+        sourceIntent: "生成总纲",
+        content: body,
+      },
+    })}\n\`\`\``
+    vi.spyOn(AgentRunner.prototype, "run").mockImplementation(async (_config, _registry, _messages, callbacks) => {
+      callbacks.onText(text)
+      callbacks.onError(new Error("输出被截断：模型已达到最大输出 token 上限"))
+      callbacks.onDone()
+      return { toolCalls: [], roundsUsed: 1, finalText: text }
+    })
+    setOutlineConversations([conversation()], "outline-active")
+    const container = await renderOutlineChatPanel()
+    const input = container.querySelector<HTMLTextAreaElement>('[aria-label="引用输入框"]')
+    await act(async () => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set
+      setValue?.call(input, "随便写点设定")
+      input?.dispatchEvent(new Event("input", { bubbles: true }))
+      input?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (useOutlineChatStore.getState().runStates["outline-active"]?.status !== "running") break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+
+    expect(container.textContent).toContain("输出被截断")
+    expect(container.textContent).not.toContain("请确认要保存的大纲文件")
+    expect(document.body.textContent).not.toContain("请确认要保存的大纲文件")
   })
 
   it("AI 大纲多 Agent 过程写入消息状态并渲染结构化面板", () => {
@@ -671,37 +1182,43 @@ describe("OutlineChatPanel controls", () => {
   })
 
   it("saves AI outline results into the inferred outline category folder", () => {
-    expect(source).toContain("classifyOutlineSaveTarget")
-    expect(source).toContain("classification.targetFolder")
-    expect(source).toContain("classification.fileName")
+    expect(source).toContain("buildClassifiedOutlineSaveRequest")
+    expect(source).toContain("built.request")
     expect(source).toContain("保存大纲文件")
-    expect(source).toContain("summarizeChapterOutlineQuality")
-    expect(source).toContain("formatChapterOutlineQualityReport")
-    expect(source).toContain("includeWarnings: true")
+    expect(source).toContain("手动保存 AI 大纲结果")
   })
 
-  it("auto-saves structured AI outline save requests from assistant output", () => {
+  it("历史消息中的 Gemini 思考摘要不会再次展示或进入手动保存", async () => {
+    setOutlineConversations([conversation([{
+      id: "thought-only-outline",
+      role: "assistant",
+      content: GEMINI_OUTLINE_THOUGHT_DUMP,
+    }])], "outline-active")
+    const container = await renderOutlineChatPanel()
+    const saveButton = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+      .find((button) => button.textContent?.includes("保存为大纲"))
+
+    expect(saveButton).toBeUndefined()
+    expect(container.textContent).not.toContain("Examining the Narrative Details")
+    expect(document.body.textContent).not.toContain("请确认要保存的大纲文件")
+  })
+
+  it("parses structured AI outline save requests and requires user confirmation before writing", () => {
     expect(source).toContain("parseOutlineSaveRequests")
     expect(source).toContain("formatOutlineSaveParseFeedback")
     expect(source).toContain("saveOutlineSaveRequests")
     expect(source).toContain("outlineSaveRequest")
-    expect(source).toContain("已自动保存")
+    expect(source).toContain("检测到可保存大纲，请确认后写入")
+    expect(source).toContain("请确认要保存的大纲文件")
+    expect(source).not.toContain("已自动保存")
     expect(source).toContain("AI 大纲输出协议")
-  })
-
-  it("生成后对可保存大纲内容输出质量检查反馈并支持继续修订", () => {
-    expect(source).toContain("buildOutlineGenerationQualityFeedback")
-    expect(source).toContain("qualityFeedback")
-    expect(source).toContain("生成后质量检查")
-    expect(source).toContain("修订质量问题")
-    expect(source).toContain("repairPrompt")
   })
 
   it("uses folder save confirm dialog for classified outline saves", () => {
     expect(source).toContain("OutlineSaveConfirmDialog")
     expect(source).toContain("OutlineSaveConfirmPayload")
     expect(source).toContain("extractCharacterSaveDrafts")
-    expect(source).toContain("classifyOutlineSaveTarget")
+    expect(source).toContain("buildClassifiedOutlineSaveRequest")
     expect(source).toContain("characterDraftsToSaveRequests")
     expect(source).toContain("splitConfirmRequiredSaveRequests")
     expect(source).toContain("mode={saveConfirmState.mode}")
@@ -712,9 +1229,26 @@ describe("OutlineChatPanel controls", () => {
     expect(source).toContain("confirmed: true")
   })
 
-  it("does not silently auto-save character requests without confirmation", () => {
+  it("does not silently auto-save outline requests without confirmation", () => {
     expect(source).toContain("confirmRequired")
     expect(source).toContain("请确认要保存的人物角色")
+    expect(source).toContain("请确认要保存的大纲文件")
+    expect(source).toContain("pendingSaveBatchesRef")
+    expect(source).toContain("presentOrQueueSaveBatch")
+  })
+
+  it("queues or merges pending outline saves across turns instead of overwriting", () => {
+    expect(source).toContain("mergeOutlineSaveRequests")
+    expect(source).toContain("saveConfirmStateRef")
+    expect(source).toContain("pendingSaveBatchesRef")
+    expect(source).toContain('current.mode === "normal" && batch.mode === "normal"')
+    expect(source).toContain("presentOrQueueSaveBatch")
+    expect(source).toContain("drainNextSaveBatch")
+    // 确认/关闭后继续 drain，避免未确认批次被覆盖丢失
+    expect(source).toContain("drainNextSaveBatch()")
+    expect(source).toContain("onClose={handleCloseSaveConfirm}")
+    expect(source).toContain("handleCloseSaveConfirm")
+    expect(source).not.toContain("pendingNormalSaveRequestsRef")
   })
 
   it("keeps a confirmation fallback when character extraction fails", () => {
@@ -736,11 +1270,16 @@ describe("OutlineChatPanel controls", () => {
     expect(trigger).toBeDefined()
     await act(async () => {
       trigger?.click()
-      await new Promise((resolve) => setTimeout(resolve, 20))
     })
-    const option = Array.from(document.body.querySelectorAll("button")).find((button) =>
-      button !== trigger && button.textContent?.includes(label),
-    ) as HTMLButtonElement | undefined
+    let option: HTMLButtonElement | undefined
+    for (let attempt = 0; attempt < 50 && !option; attempt += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
+      option = Array.from(document.body.querySelectorAll("button")).find((button) =>
+        button !== trigger && button.textContent?.includes(label),
+      ) as HTMLButtonElement | undefined
+    }
     expect(option).toBeDefined()
     await act(async () => {
       option?.click()
@@ -1116,6 +1655,72 @@ describe("OutlineChatPanel controls", () => {
     const answer = useOutlineChatStore.getState().conversations[0].messages.at(-1)?.content ?? ""
     expect(answer).toContain("# \u4eba\u7269\u8bbe\u5b9a")
     expect(answer).not.toContain("```markdown")
+  })
+
+  it("重新生成完整结果仅含 Gemini 思考摘要时关闭 reasoning 重试一次", async () => {
+    useWikiStore.setState({
+      llmConfig: {
+        ...useWikiStore.getState().llmConfig,
+        reasoning: { mode: "high" },
+      },
+    })
+    const regenerated = "# 第27章 地下乱战\n\n## 核心事件\n沈渊截断敌方增援。"
+    const runSpy = vi.spyOn(AgentRunner.prototype, "run").mockImplementation(async (config, _registry, _messages, callbacks) => {
+      const text = runSpy.mock.calls.length === 1 ? GEMINI_OUTLINE_THOUGHT_DUMP : regenerated
+      callbacks.onText(text)
+      callbacks.onDone()
+      return { toolCalls: [], roundsUsed: 1, finalText: text }
+    })
+    setOutlineConversations([conversation([
+      { id: "u-retry", role: "user", content: "生成第27章章纲" },
+      { id: "a-retry", role: "assistant", content: "# 旧章纲", intentPhase: "generation" },
+    ])], "outline-active")
+    const container = await renderOutlineChatPanel()
+    const button = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+      .find((item) => item.textContent?.includes("重新生成"))
+
+    await act(async () => {
+      button?.click()
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (runSpy.mock.calls.length === 2 && useOutlineChatStore.getState().runStates["outline-active"]?.status !== "running") break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+
+    expect(runSpy).toHaveBeenCalledTimes(2)
+    expect(runSpy.mock.calls[1]?.[0].requestOverrides?.reasoning).toEqual({ mode: "off" })
+    const answer = useOutlineChatStore.getState().conversations[0].messages.at(-1)?.content ?? ""
+    expect(answer).toContain("沈渊截断敌方增援")
+    expect(answer).not.toContain("Analyzing the Conflict's Dynamics")
+  })
+
+  it("生成阶段重新生成若再次返回意图标记则报错并阻止循环", async () => {
+    const protocolText = `<!-- intent_clarity -->\n{"clarity":"clear","module":"章节细纲","analysis":"重复分析","detectedScope":"第236章","missingItems":[],"options":[],"question":""}\n<!-- /intent_clarity -->`
+    const runSpy = vi.spyOn(AgentRunner.prototype, "run").mockImplementation(async (_config, _registry, _messages, callbacks) => {
+      callbacks.onText(protocolText)
+      callbacks.onDone()
+      return { toolCalls: [], roundsUsed: 1, finalText: protocolText }
+    })
+    setOutlineConversations([conversation([
+      { id: "u-generation", role: "user", content: "直接生成第236章章纲" },
+      { id: "a-generation", role: "assistant", content: "# 旧章纲", intentPhase: "generation" },
+    ])], "outline-active")
+    const container = await renderOutlineChatPanel()
+    const button = Array.from(container.querySelectorAll<HTMLButtonElement>("button"))
+      .find((item) => item.textContent?.includes("重新生成"))
+    await act(async () => {
+      button?.click()
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (useOutlineChatStore.getState().runStates["outline-active"]?.status !== "running") break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+
+    expect(runSpy).toHaveBeenCalledTimes(1)
+    const assistant = useOutlineChatStore.getState().conversations[0].messages.at(-1)
+    expect(assistant?.intentProtocolError).toContain("已阻止重复意图分析和自动循环")
+    expect(container.textContent).toContain("已阻止重复意图分析和自动循环")
+    expect(container.textContent).not.toContain("继续生成")
   })
 
   it.each(["\u751f\u6210\u4eba\u7269\u8bbe\u5b9a", "\u751f\u6210\u4e16\u754c\u89c2", "\u7ee7\u7eed\u5b8c\u5584\u4eba\u7269\u5173\u7cfb", "\u7ee7\u7eed\u8865\u5145\u4e16\u754c\u89c2", "\u7ec6\u5316\u5f53\u524d\u5927\u7eb2", "\u7ee7\u7eed\u5b8c\u5584\u5f53\u524d\u6a21\u5757"])("structured next step triggers Markdown finalization: %s", async (label) => {

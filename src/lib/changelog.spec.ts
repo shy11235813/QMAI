@@ -2,43 +2,16 @@ import { describe, expect, it } from "vitest"
 import { allChangelog, currentVersionChangelog } from "./changelog"
 
 describe("changelog", () => {
-  it("shows the latest visible 2.2 releases before earlier releases", () => {
+  it("shows current releases first and keeps intentionally retained history", () => {
     const entries = allChangelog()
     const versions = entries.map((entry) => entry.version)
 
-    expect(versions.slice(0, 30)).toEqual([
-      "2.2.37",
-      "2.2.36",
-      "2.2.35",
-      "2.2.33",
-      "2.2.32",
-      "2.2.31",
-      "2.2.30",
-      "2.2.29",
-      "2.2.27",
-      "2.2.26",
-      "2.2.25",
-      "2.2.24",
-      "2.2.23",
-      "2.2.22",
-      "2.2.21",
-      "2.2.20",
-      "2.2.19",
-      "2.2.18",
-      "2.2.17",
-      "2.2.16",
-      "2.2.14",
-      "2.2.13",
-      "2.2.12",
-      "2.2.11",
-      "2.2.10",
-      "2.2.9",
-      "2.2.8",
-      "2.2.7",
-      "2.2.0",
-      "2.1.0",
-    ])
-    expect(versions[30]).toBe("2.0.0")
+    expect(versions.slice(0, 3)).toEqual(["3.2.13", "3.2.12", "3.2.11"])
+    expect(versions).toContain("3.0.9")
+    expect(versions).toContain("2.2.37")
+    expect(versions).toContain("2.1.0")
+    expect(versions).toContain("2.0.0")
+    expect(new Set(versions).size).toBe(versions.length)
 
     for (let patch = 1; patch <= 6; patch += 1) {
       expect(versions).not.toContain(`2.2.${patch}`)
@@ -59,6 +32,33 @@ describe("changelog", () => {
     for (let patch = 8; patch <= 32; patch += 1) {
       expect(versions).not.toContain(`1.0.${patch}`)
     }
+
+    const release3213 = currentVersionChangelog("3.2.13")[0]
+    expect(release3213.version).toBe("3.2.13")
+    expect(release3213.highlights.zh.join("\n")).toContain("平台基线")
+    expect(release3213.highlights.zh.join("\n")).toContain("联网搜索独立开关")
+    expect(release3213.highlights.zh.join("\n")).toContain("reasoning_effort")
+    expect(release3213.highlights.en.join("\n")).toContain("Platform Baseline")
+
+    const release328 = currentVersionChangelog("3.2.8")[0]
+    expect(release328.version).toBe("3.2.8")
+    expect(release328.highlights.zh.join("\n")).toContain("拆书并行分析")
+    expect(release328.highlights.zh.join("\n")).toContain("故事导图历史全保留")
+    expect(release328.highlights.zh.join("\n")).toContain("模型设置融合")
+    expect(release328.highlights.zh.join("\n")).toContain("界面精简")
+    expect(release328.highlights.en.join("\n")).toContain("Parallel Book Analysis")
+
+    const release329 = currentVersionChangelog("3.2.9")[0]
+    expect(release329.version).toBe("3.2.9")
+    expect(release329.highlights.zh.join("\n")).toContain("修复提取章节遗漏最后一章")
+    expect(release329.highlights.zh.join("\n")).toContain("故事导图更完整")
+    expect(release329.highlights.zh.join("\n")).toContain("生成内容可删除可恢复")
+    expect(release329.highlights.en.join("\n")).toContain("Chapter Extraction Fix")
+
+    const release3210 = currentVersionChangelog("3.2.10")[0]
+    expect(release3210.version).toBe("3.2.10")
+    expect(release3210.highlights.zh.join("\n")).toContain("导入修复")
+    expect(release3210.highlights.en.join("\n")).toContain("Import Fix")
 
     const release = currentVersionChangelog("2.0.0")[0]
     expect(release.highlights.en.join("\n")).toContain("Major release")

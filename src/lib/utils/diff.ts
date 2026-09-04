@@ -1,6 +1,13 @@
-export type DiffLineType = "add" | "remove" | "unchanged"
+const LEADING_LINE_WHITESPACE = /^[\t \u00A0\u3000]+/gm
 
-export interface DiffLine {
+/** 对比用：统一换行，并丢掉行首缩进（空格/Tab/全角空格）。 */
+export function prepareDiffText(value: string): string {
+  return value.replace(/\r\n?/g, "\n").replace(LEADING_LINE_WHITESPACE, "")
+}
+
+type DiffLineType = "add" | "remove" | "unchanged"
+
+interface DiffLine {
   type: DiffLineType
   content: string
   originalLine?: number

@@ -2,6 +2,12 @@ import type { LlmConfig } from "@/stores/wiki-store"
 import type { ProviderOverride } from "@/stores/wiki-store"
 import { AZURE_OPENAI_API_VERSION } from "@/lib/azure-openai"
 import type { LlmPreset } from "./llm-presets"
+import {
+  normalizeUserLlmContextSize,
+  normalizeUserLlmMaxOutputTokens,
+} from "@/lib/llm-context-size"
+import { resolveCodexCliTimeoutMinutes } from "@/lib/codex-cli-timeout"
+import { resolveCodexSpeedMode } from "@/lib/codex-cli-speed"
 
 /**
  * Build a full LlmConfig from a preset template + the user's saved
@@ -16,44 +22,49 @@ export function resolveConfig(
   const ov = override ?? {}
   const apiKey = ov.apiKey ?? ""
   const model = ov.model?.trim() || preset.defaultModel || ""
-  const maxContextSize =
-    ov.maxContextSize ?? preset.suggestedContextSize ?? fallback.maxContextSize
+  const rawMaxContextSize = normalizeUserLlmContextSize(
+    ov.maxContextSize ?? preset.suggestedContextSize ?? fallback.maxContextSize,
+  )
+  const rawMaxOutputTokens = normalizeUserLlmMaxOutputTokens(
+    ov.maxOutputTokens ?? preset.suggestedMaxOutputTokens ?? fallback.maxOutputTokens,
+  )
   const reasoning = ov.reasoning ?? { mode: "auto" as const }
   const localCliIsolation = ov.localCliIsolation === true
-  const codexCliTimeoutMinutes =
-    typeof ov.codexCliTimeoutMinutes === "number" && Number.isFinite(ov.codexCliTimeoutMinutes)
-      ? Math.max(1, Math.min(240, Math.floor(ov.codexCliTimeoutMinutes)))
-      : undefined
+  const functionCallingEnabled = ov.functionCallingEnabled !== false
+  const codexCliTimeoutMinutes = resolveCodexCliTimeoutMinutes(ov.codexCliTimeoutMinutes)
+  const codexSpeedMode = resolveCodexSpeedMode(ov.codexSpeedMode)
+
+  let config: LlmConfig
 
   if (preset.provider === "custom") {
-    return {
+    config = {
       provider: "custom",
       apiKey,
       model,
       ollamaUrl: fallback.ollamaUrl,
       customEndpoint: ov.baseUrl ?? preset.baseUrl ?? "",
-      maxContextSize,
+      maxContextSize: rawMaxContextSize,
+      maxOutputTokens: rawMaxOutputTokens,
       apiMode: ov.apiMode ?? preset.apiMode ?? "chat_completions",
       reasoning,
       localCliIsolation: false,
+      functionCallingEnabled,
     }
-  }
-
-  if (preset.provider === "ollama") {
-    return {
+  } else if (preset.provider === "ollama") {
+    config = {
       provider: "ollama",
       apiKey: "",
       model,
       ollamaUrl: ov.baseUrl ?? preset.baseUrl ?? "http://localhost:11434",
       customEndpoint: fallback.customEndpoint,
-      maxContextSize,
+      maxContextSize: rawMaxContextSize,
+      maxOutputTokens: rawMaxOutputTokens,
       reasoning,
       localCliIsolation: false,
+      functionCallingEnabled,
     }
-  }
-
-  if (preset.provider === "azure") {
-    return {
+  } else if (preset.provider === "azure") {
+    config = {
       provider: "azure",
       apiKey,
       model,
@@ -61,57 +72,64 @@ export function resolveConfig(
       customEndpoint: ov.baseUrl ?? preset.baseUrl ?? "",
       azureApiVersion: ov.azureApiVersion ?? preset.azureApiVersion ?? AZURE_OPENAI_API_VERSION,
       azureModelFamily: ov.azureModelFamily ?? preset.azureModelFamily ?? "auto",
-      maxContextSize,
+      maxContextSize: rawMaxContextSize,
+      maxOutputTokens: rawMaxOutputTokens,
       reasoning,
       localCliIsolation: false,
+      functionCallingEnabled,
     }
-  }
-
-  if (preset.provider === "claude-code" || preset.provider === "codex-cli") {
+  } else if (preset.provider === "claude-code" || preset.provider === "codex-cli") {
     // Subprocess transport — no apiKey, no endpoint URL. Model id is
-    // passed straight to the local CLI's model flag when the user
-    // explicitly sets one. Leaving it empty lets the local CLI use the
-    // machine's own configured default model.
-    return {
+    // passed straight to the local CLI. Claude can inherit its machine
+    // default; Codex is pinned to QMAI's curated default unless the user
+    // explicitly selects another app-server model.
+    config = {
       provider: preset.provider,
       apiKey: "",
-      model: ov.model?.trim() || "",
+      model: ov.model?.trim() || (preset.provider === "codex-cli" ? preset.defaultModel : "") || "",
       ollamaUrl: fallback.ollamaUrl,
       customEndpoint: fallback.customEndpoint,
-      maxContextSize,
+      maxContextSize: rawMaxContextSize,
+      maxOutputTokens: rawMaxOutputTokens,
       reasoning,
       localCliIsolation,
       codexCliTimeoutMinutes: preset.provider === "codex-cli" ? codexCliTimeoutMinutes : undefined,
+      codexSpeedMode: preset.provider === "codex-cli" ? codexSpeedMode : undefined,
+      functionCallingEnabled,
     }
-  }
-
-  if (preset.provider === "cursor-cli") {
+  } else if (preset.provider === "cursor-cli") {
     // HTTP bridge via cursor-api-proxy. Optional apiKey only if the
     // proxy was started with CURSOR_BRIDGE_API_KEY.
-    return {
+    config = {
       provider: "cursor-cli",
       apiKey,
       model: ov.model?.trim() || preset.defaultModel || "",
       ollamaUrl: fallback.ollamaUrl,
       customEndpoint: ov.baseUrl ?? preset.baseUrl ?? "http://127.0.0.1:8765/v1",
-      maxContextSize,
+      maxContextSize: rawMaxContextSize,
+      maxOutputTokens: rawMaxOutputTokens,
       apiMode: "chat_completions",
       reasoning,
       localCliIsolation: false,
+      functionCallingEnabled,
+    }
+  } else {
+    // openai / anthropic / google / minimax — use fixed endpoint baked into the
+    // provider dispatch. We still let users override baseUrl via apiKey env if
+    // needed by editing manually, but presets for these don't expose it.
+    config = {
+      provider: preset.provider,
+      apiKey,
+      model,
+      ollamaUrl: fallback.ollamaUrl,
+      customEndpoint: fallback.customEndpoint,
+      maxContextSize: rawMaxContextSize,
+      maxOutputTokens: rawMaxOutputTokens,
+      reasoning,
+      localCliIsolation: false,
+      functionCallingEnabled,
     }
   }
 
-  // openai / anthropic / google / minimax — use fixed endpoint baked into the
-  // provider dispatch. We still let users override baseUrl via apiKey env if
-  // needed by editing manually, but presets for these don't expose it.
-  return {
-    provider: preset.provider,
-    apiKey,
-    model,
-    ollamaUrl: fallback.ollamaUrl,
-    customEndpoint: fallback.customEndpoint,
-    maxContextSize,
-    reasoning,
-    localCliIsolation: false,
-  }
+  return config
 }

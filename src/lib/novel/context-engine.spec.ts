@@ -1,5 +1,14 @@
-import { describe, expect, it } from "vitest"
-import { annotateChapterOutlineStatus, contextPackToPrompt, trimContextPack, type ContextPack } from "./context-engine"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
+import i18n from "@/i18n"
+import { charsPerTokenForLanguage } from "@/lib/context-budget"
+import {
+  annotateChapterOutlineStatus,
+  contextPackToPrompt,
+  pickChapterOutlineByNumber,
+  selectWritingEntitySearchOutline,
+  trimContextPack,
+  type ContextPack,
+} from "./context-engine"
 
 const basePack: ContextPack = {
   task: "生成第2章正文",
@@ -10,6 +19,7 @@ const basePack: ContextPack = {
   characterStates: "",
   soulDoc: "",
   characterAuras: "",
+  storyFrameworkBinding: "",
   cognitionStates: "",
   foreshadowingStates: "",
   timeline: "",
@@ -46,16 +56,85 @@ describe("annotateChapterOutlineStatus", () => {
     expect(annotateChapterOutlineStatus(content)).toBe(content)
   })
 
-  it("草稿章纲添加普通 AI 会话风险提示", () => {
+  it("草稿章纲只添加资料状态，不把状态变成生成阻断指令", () => {
     const result = annotateChapterOutlineStatus("## 基础信息\n- 当前状态：草稿\n")
 
     expect(result).toContain("章纲状态提示")
     expect(result).toContain("当前状态为「草稿」")
+    expect(result).toContain("不构成暂停生成、要求确认或向用户追问的指令")
     expect(result).toContain("不得自行补写或改写章纲")
+    expect(result).not.toContain("生成正文前应提醒用户确认")
+  })
+})
+
+describe("pickChapterOutlineByNumber", () => {
+  it("只返回目标章节，不把相邻章节当作搜索兜底", () => {
+    const candidates = [
+      {
+        path: "wiki/outlines/第237章-银河号介入.md",
+        content: "# 第237章：银河号介入\n\n后续承接：奥斯陆断线细节留第239章。",
+      },
+      { path: "wiki/outlines/第239章-批准书上的血迹.md", content: "# 第239章：批准书上的血迹" },
+    ]
+
+    expect(pickChapterOutlineByNumber(candidates, 239)).toContain("第239章")
+    expect(pickChapterOutlineByNumber(candidates.slice(0, 1), 239)).toBe("")
+  })
+})
+
+describe("selectWritingEntitySearchOutline", () => {
+  it("按章纲、卷纲、本章目标、完整大纲依次选择且不拼接低优先级来源", () => {
+    const sources = {
+      chapterOutline: "第277章章纲：猎户座侦察系统投入测试。",
+      volumeContext: "第五卷：宇宙系列侦察卫星列装。",
+      chapterGoal: "第277章：猎户座投入测试。",
+      outline: "总纲：877型基洛级潜艇与971型阿库拉级核潜艇。",
+    }
+
+    expect(selectWritingEntitySearchOutline(sources)).toBe(sources.chapterOutline)
+    expect(selectWritingEntitySearchOutline({ ...sources, chapterOutline: "" })).toBe(sources.volumeContext)
+    expect(selectWritingEntitySearchOutline({
+      ...sources,
+      chapterOutline: "",
+      volumeContext: "",
+    })).toBe(sources.chapterGoal)
+    expect(selectWritingEntitySearchOutline({
+      ...sources,
+      chapterOutline: "",
+      volumeContext: "",
+      chapterGoal: "",
+    })).toBe(sources.outline)
+  })
+
+  it("不同章节只返回各自章纲，不夹带固定总纲装备", () => {
+    const outline = "总纲：877型基洛级潜艇、971型阿库拉级攻击核潜艇。"
+    const chapter276 = selectWritingEntitySearchOutline({
+      chapterOutline: "第276章章纲：武装走廊完成清场。",
+      outline,
+    })
+    const chapter277 = selectWritingEntitySearchOutline({
+      chapterOutline: "第277章章纲：猎户座侦察系统投入测试。",
+      outline,
+    })
+
+    expect(chapter276).toContain("武装走廊")
+    expect(chapter277).toContain("猎户座")
+    expect(chapter276).not.toContain("基洛级")
+    expect(chapter277).not.toContain("阿库拉级")
   })
 })
 
 describe("trimContextPack 两级裁剪", () => {
+  // Trim-level cases were authored against the old hardcoded ×4 char quota.
+  // Pin English density so tokenBudget→chars stays comparable; CJK coverage
+  // lives in the language-density nested suite below.
+  beforeEach(async () => {
+    await i18n.changeLanguage("en")
+  })
+  afterEach(async () => {
+    await i18n.changeLanguage("zh")
+  })
+
   const fullPack: ContextPack = {
     task: "生成第10章正文",
     chapterGoal: "主角遭遇反派，爆发冲突",
@@ -77,6 +156,7 @@ describe("trimContextPack 两级裁剪", () => {
     previousChapterEnding: "林小天被两名外门弟子押着，一步步走向禁地。他的心中充满愤怒，但更多的是不甘。他不甘心就这样被废掉修为，他不甘心就这样认输。就在禁地大门即将关上的那一刻，他猛地抬起头，眼中闪过一道精光。",
     characterStates: "林小天：炼气九层，性格坚毅，身负神秘玉佩\n苏婉儿：炼气八层，善良聪慧，与主角交好\n张天霸：筑基初期，宗门天才，心胸狭窄",
     characterAuras: "林小天：不屈、热血、成长型\n苏婉儿：温柔、聪慧、辅助型\n张天霸：傲慢、残忍、反派型",
+    storyFrameworkBinding: "",
     foreshadowingStates: "玉佩秘密：未完全解开，疑似上古大能遗物\n秘境传承：仅获得基础功法，更深层传承待解锁\n苏婉儿身份：表面是普通弟子，似乎另有背景",
     cognitionStates: "林小天当前心态：愤怒但冷静，决心反击\n张天霸当前心态：傲慢自大，想彻底废掉主角\n苏婉儿当前心态：担忧主角安危，想办法营救",
     timeline: "第1章：山村觉醒\n第2章：入门青云宗\n第3章：杂役修炼\n第4章：宗门小比\n第5章：秘境传承\n第6章：初遇冲突\n第7章：下山历练\n第8章：结识婉儿\n第9章：被陷禁地\n第10章：大战在即",
@@ -111,19 +191,16 @@ describe("trimContextPack 两级裁剪", () => {
   })
 
   it("第二级裁剪：放不下的字段做内容精简", () => {
+    // Minimal pack so the only overflowing field is relatedSettings — forces
+    // the partial-trim path instead of whole-field drops.
     const smallPack: ContextPack = {
-      ...fullPack,
-      searchResults: "",
-      graphSearchResults: "",
-      nextChapterAdvice: "",
+      ...basePack,
+      task: "测试",
       relatedSettings: "世界设定内容。" + "详细描述。".repeat(100),
-      canonRules: "",
-      writingStyle: "",
-      timeline: "",
-      revisionDirectives: "",
     }
     const result = trimContextPack(smallPack, 100)
     expect(result.partiallyTrimmedField).toBeDefined()
+    expect(result.partiallyTrimmedField?.fieldKey).toBe("relatedSettings")
     expect(result.partiallyTrimmedField?.keptChars).toBeLessThan(result.partiallyTrimmedField?.originalChars ?? 0)
   })
 
@@ -171,5 +248,37 @@ describe("trimContextPack 两级裁剪", () => {
     const result = trimContextPack(fullPack, 10000, { excludeOutline: true })
     expect(result.prompt).not.toContain("第3章：试炼")
     expect(result.prompt).toContain("生成第10章正文")
+  })
+
+  describe("语言密度参与字符配额", () => {
+    afterEach(async () => {
+      await i18n.changeLanguage("zh")
+    })
+
+    it("同 token 预算下 CJK 字符配额约为英文的 1/4，并更早触发裁剪", async () => {
+      const tokenBudget = 500
+      // Fits English (×4 → 2000 chars) but not CJK (×1 → 500 chars).
+      const pack: ContextPack = {
+        ...basePack,
+        task: "测试语言密度",
+        soulDoc: "文".repeat(1_200),
+      }
+
+      expect(charsPerTokenForLanguage("zh")).toBe(charsPerTokenForLanguage("en") / 4)
+
+      await i18n.changeLanguage("zh")
+      expect(charsPerTokenForLanguage()).toBe(1)
+      const cjk = trimContextPack(pack, tokenBudget)
+      expect(
+        cjk.trimmedFields.length + (cjk.partiallyTrimmedField ? 1 : 0),
+      ).toBeGreaterThan(0)
+
+      await i18n.changeLanguage("en")
+      expect(charsPerTokenForLanguage()).toBe(4)
+      const en = trimContextPack(pack, tokenBudget)
+      expect(en.trimmedFields).toHaveLength(0)
+      expect(en.partiallyTrimmedField).toBeUndefined()
+      expect(en.finalChars).toBeGreaterThan(cjk.finalChars)
+    })
   })
 })

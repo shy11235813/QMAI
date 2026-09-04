@@ -5,9 +5,11 @@ import {
   useEffect,
   useMemo,
   useState,
+  useDeferredValue,
 } from "react";
 import { createPortal } from "react-dom";
 import {
+  Check,
   ChevronDown,
   X,
   Save,
@@ -21,7 +23,13 @@ import {
   ArrowDown,
 } from "lucide-react";
 import { useWikiStore } from "@/stores/wiki-store";
-import { saveAiOutlineModel } from "@/lib/project-store";
+import {
+  resolveOutlineWorkflowMode,
+  type OutlineWorkflowMode,
+} from "@/lib/agent/workflow-mode";
+import { OUTPUT_TRUNCATED_ERROR_MARKER } from "@/lib/llm-client";
+import { Button } from "@/components/ui/button";
+import { saveAiOutlineModel, saveOutlineWorkflowMode } from "@/lib/project-store";
 import {
   useOutlineChatStore,
   type OutlineMultiAgentRunState,
@@ -55,16 +63,11 @@ import {
 import { OutlineWizardDialog } from "@/components/sources/outline-wizard-dialog";
 import { NovelGenerationRequestMessage } from "@/components/sources/novel-generation-request-message";
 import { OutlineMultiAgentPanel } from "@/components/sources/outline-multi-agent-panel";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { Button } from "@/components/ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+  OutlineStandardWorkflowPanel,
+  shouldUseOutlineStandardWorkflowCard,
+} from "@/components/sources/outline-standard-workflow-panel";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { OUTLINE_SECTION_GENERATION_CONFIGS } from "@/lib/novel/outline-section-configs";
 import {
   buildOutlineWizardPrompt,
@@ -73,12 +76,19 @@ import {
 } from "@/lib/novel/outline-wizard";
 import {
   createNovelGenerationRequestPackage,
+  getOutlineMessageModelContent,
   mapOutlineMessagesForModel,
   buildOutlineRegenerationInput,
   isExplicitStructuredGenerationFollowUp,
+  isInternalOutlineMessage,
   mapOutlineConversationsForModel,
   type NovelGenerationRequestPackage,
 } from "@/lib/novel/novel-generation-request-package";
+import { buildSelectedSkillsPrompt } from "@/lib/agent/plugins/select-skills-plugin";
+import {
+  getOutlineSkillNames,
+  resolveAvailableSkillsByNames,
+} from "@/lib/novel/skill-route-registry";
 import {
   buildBoundedSubAgentMergePayload,
   type OutlineSubAgentPlan,
@@ -92,23 +102,29 @@ import {
   parseDynamicOutlinePlan,
 } from "@/lib/novel/outline-dynamic-agent-planner";
 import { buildScopedOutlineSubAgentContext } from "@/lib/novel/outline-agent-context";
-import { normalizeOutlineMarkdown, prepareOutlineSaveDraft } from "@/lib/outline-save";
+import {
+  buildClassifiedOutlineSaveRequest,
+  isSaveableOutlineDeliverable,
+  prepareOutlineSaveSourceContent,
+} from "@/lib/outline-save";
 import {
   type CharacterSaveDraft,
   extractCharacterSaveDrafts,
 } from "@/lib/novel/character-save-extractor";
-import { classifyOutlineSaveTarget } from "@/lib/novel/outline-save-classifier";
 import {
-  buildOutlineGenerationQualityFeedback,
-  formatChapterOutlineQualityReport,
-  isLikelyChapterOutline,
-  type OutlineGenerationQualityFeedback,
-  summarizeChapterOutlineQuality,
-} from "@/lib/novel/outline-quality-check";
+  buildCharacterAgentSystemPrompt,
+  buildCharacterAgentPlans,
+  buildCharacterPlannerSystemPrompt,
+  buildCharacterPlannerUserPrompt,
+  parseCharacterPlannerResult,
+  runCharacterMultiAgent,
+  type CharacterAgentPlan,
+  type CharacterAgentResult,
+} from "@/lib/novel/character-multi-agent";
 import {
   characterDraftsToSaveRequests,
-  extractBodyContent,
   formatOutlineSaveParseFeedback,
+  mergeOutlineSaveRequests,
   type OutlineSaveRequest,
   parseOutlineSaveRequests,
   saveOutlineSaveRequests,
@@ -119,13 +135,23 @@ import {
   resolveNovelModel,
   resolveUsableModelKey,
 } from "@/lib/novel/model-resolver";
-import { getEffectiveSavedModels } from "@/lib/llm-model-keys";
+import { hasAvailableModels as hasConfiguredModels } from "@/lib/llm-model-keys";
+import {
+  planOutlineRequestBudget,
+  type OutlineBudgetStage,
+} from "@/lib/context-budget";
+import {
+  getEffectiveMaxContextSize,
+  getEffectiveMaxOutputTokens,
+  thinkingMinMaxTokens,
+} from "@/lib/llm-providers";
 import { ChatModelSelector } from "@/components/chat/chat-model-selector";
-import { useStreamingText } from "@/hooks/use-streaming-text";
+import { ContextUsageRing } from "@/components/chat/context-usage-ring";
 import { highlightCode } from "@/lib/streaming-code-highlight";
 import { separateThinking } from "@/lib/separate-thinking";
 import { StreamingMarkdown } from "@/components/common/streaming-markdown";
 import { ContextHubDetails } from "@/components/common/context-hub-details";
+import { parseContextHubSnapshotRef } from "@/lib/context-hub/types";
 import {
   ReferenceInput,
   type InsertReferenceTokens,
@@ -144,9 +170,18 @@ import {
 import type { ReferenceToken } from "@/lib/reference/types";
 import { useChatStore } from "@/stores/chat-store";
 import { AgentRunner } from "@/lib/agent/runner";
+import {
+  isReasoningDisabled,
+  isReasoningOnlyResponseError,
+  withReasoningDisabled,
+} from "@/lib/reasoning-retry";
+import {
+  isThoughtDumpText,
+  stripThoughtDumpFromText,
+} from "@/lib/thought-dump";
 import { ToolRegistry } from "@/lib/agent/registry";
 import { buildAgentConfig, modelSupportsTools } from "@/lib/agent/config";
-import type { AgentMessage, AgentRunRecord } from "@/lib/agent/types";
+import type { AgentConfig, AgentMessage, AgentRunRecord } from "@/lib/agent/types";
 import {
   applyAgentToolEvent,
   settleRunningAgentToolCalls,
@@ -176,12 +211,21 @@ import {
   buildContextHubSystemContent,
   buildSessionContextSummary,
   flattenContextHubSystemContent,
+  buildLlmRequestDiagnostics,
   getContextHub,
   persistContextHubProviderUsage,
   type ContextHubResult,
   type ContextHubSnapshotRef,
 } from "@/lib/context-hub";
+import type { UserMemoryDecision } from "@/lib/user-memory/decision-trace";
+import {
+  buildContextUsageSnapshot,
+  calibrateContextUsageSnapshot,
+  composeLiveContextUsage,
+} from "@/lib/context-usage";
+import { selectContextHistoryMessages } from "@/lib/context-hub/session-summary";
 import { addLlmUsage, type LlmUsage } from "@/lib/llm-usage";
+import { LlmRequestTraceCollector } from "@/lib/llm-request-trace";
 import { enqueueUserMemoryLearning } from "@/lib/user-memory/learning-service";
 import { recordLatestUserMemoryFeedback } from "@/lib/user-memory/feedback-service";
 import {
@@ -191,7 +235,9 @@ import {
 import { createWriteOutlineNodeTool } from "@/lib/agent/tools/write-outline-node";
 import {
   buildIntentAnalysisPrompt,
-  parseIntentClarity,
+  buildIntentPhaseSystemRules,
+  classifyDirectOutlineGenerationRequest,
+  parseIntentClarityProtocol,
   shouldAutoFollowUpGeneration,
   stripStructuredMarkers,
   type IntentClarityResult,
@@ -227,15 +273,73 @@ import {
 
 type OutlineSendResult = { started: boolean; sent: boolean };
 
-const OUTLINE_CHAT_DISABLED_TOOLS = ["write_chapter", "write_memory"];
-const OUTLINE_CHAT_WIZARD_DISABLED_TOOLS = [
-  ...OUTLINE_CHAT_DISABLED_TOOLS,
-  "write_outline_node",
-];
+const OUTLINE_REASONING_ONLY_ERROR_MESSAGE =
+  "模型只输出了思考内容，没有输出正文。已关闭 reasoning 重试一次，仍未返回可用的大纲内容。";
+
+export function filterOutlineGeneratedContent(content: string): {
+  content: string;
+  reasoningOnly: boolean;
+} {
+  const trimmed = content.trim();
+  if (!trimmed) return { content: "", reasoningOnly: false };
+
+  const stripped = stripThoughtDumpFromText(trimmed).trim();
+  const reasoningOnly = !stripped || (
+    stripped === trimmed && isThoughtDumpText(trimmed)
+  );
+  return {
+    content: reasoningOnly ? "" : stripped,
+    reasoningOnly,
+  };
+}
+
+type OutlineFilteredAttempt = {
+  text: string;
+  error?: Error;
+};
+
+async function runOutlineAttemptWithReasoningRetry<T extends OutlineFilteredAttempt>(
+  config: Pick<AgentConfig, "llmConfig" | "requestOverrides">,
+  runAttempt: (requestOverrides: AgentConfig["requestOverrides"]) => Promise<T>,
+  onRetry?: (thoughtText: string) => void,
+): Promise<T> {
+  const firstAttempt = await runAttempt(config.requestOverrides);
+  const firstOutput = filterOutlineGeneratedContent(firstAttempt.text);
+  const firstReasoningOnlyError = Boolean(
+    firstAttempt.error && isReasoningOnlyResponseError(firstAttempt.error),
+  );
+
+  // AgentRunner 已经会对供应商明确上报的 reasoning-only 错误重试；
+  // 这里只为“被当作普通文本返回”的思考摘要补一次上层重试。
+  if (firstReasoningOnlyError) {
+    throw new Error(OUTLINE_REASONING_ONLY_ERROR_MESSAGE);
+  }
+  if (!firstOutput.reasoningOnly) {
+    return { ...firstAttempt, text: firstOutput.content };
+  }
+  if (isReasoningDisabled(config.llmConfig, config.requestOverrides)) {
+    throw new Error(OUTLINE_REASONING_ONLY_ERROR_MESSAGE);
+  }
+
+  onRetry?.(firstAttempt.text);
+  const retryAttempt = await runAttempt(withReasoningDisabled(config.requestOverrides));
+  const retryOutput = filterOutlineGeneratedContent(retryAttempt.text);
+  if (
+    retryOutput.reasoningOnly
+    || !retryOutput.content
+    || (retryAttempt.error && isReasoningOnlyResponseError(retryAttempt.error))
+  ) {
+    throw new Error(OUTLINE_REASONING_ONLY_ERROR_MESSAGE);
+  }
+  return { ...retryAttempt, text: retryOutput.content };
+}
+
+const OUTLINE_CHAT_DISABLED_TOOLS = ["write_chapter", "write_memory", "write_outline_node"];
+const OUTLINE_CHAT_WIZARD_DISABLED_TOOLS = [...OUTLINE_CHAT_DISABLED_TOOLS];
 
 function showOutlineAutoSaveError(message: string) {
   toast.error(message, {
-    title: "自动保存失败",
+    title: "大纲保存失败",
     persistent: true,
     dedupeKey: `outline-auto-save:${message}`,
   });
@@ -243,6 +347,46 @@ function showOutlineAutoSaveError(message: string) {
 
 function mergeDisabledTools(...groups: Array<readonly string[] | undefined>): string[] {
   return Array.from(new Set(groups.flatMap((group) => group ?? [])));
+}
+
+function messageContentToText(content: AgentMessage["content"]): string {
+  if (typeof content === "string") return content;
+  return content.map((block) => (block.type === "text" ? block.text : "")).join("");
+}
+
+function appendSystemRules(
+  content: AgentMessage["content"],
+  rules: string,
+): AgentMessage["content"] {
+  if (!rules.trim()) return content;
+  if (typeof content === "string") return [content, rules].filter(Boolean).join("\n\n");
+  return [...content, { type: "text", text: rules }];
+}
+
+function persistOutlineConversationContextUsage(input: {
+  conversationId: string
+  windowTokens: number
+  systemPrompt: string
+  contextHubResult?: ContextHubResult | null
+  historyMessages?: Array<{ content: string }>
+  currentInput?: string
+  usage?: LlmUsage
+}): void {
+  useOutlineChatStore.getState().setConversationContextUsage(
+    input.conversationId,
+    calibrateContextUsageSnapshot(
+      buildContextUsageSnapshot({
+        windowTokens: input.windowTokens,
+        softwareRules: input.systemPrompt,
+        stableTokens: input.contextHubResult?.stats.stableTokens,
+        summaryTokens: input.contextHubResult?.stats.summaryTokens,
+        dynamicTokens: input.contextHubResult?.stats.dynamicTokens,
+        historyTexts: (input.historyMessages ?? []).map((message) => message.content),
+        currentInput: input.currentInput,
+      }),
+      input.usage,
+    ),
+  );
 }
 
 const OUTLINE_CHAT_SKILL_ROUTES = [
@@ -331,55 +475,98 @@ function buildOutlineAgentUserContent(
   ].join("\n");
 }
 
+function isOutlineOutputTruncated(error?: Error | null): boolean {
+  const message = error?.message ?? "";
+  return message.includes(OUTPUT_TRUNCATED_ERROR_MARKER) || message.includes("最大输出 token");
+}
+
+const OUTLINE_WORKFLOW_MODE_OPTIONS: Array<{
+  mode: OutlineWorkflowMode;
+  label: string;
+  description: string;
+  routeDescription: string;
+}> = [
+  {
+    mode: "fast",
+    label: "快速",
+    description: "普通对话",
+    routeDescription: "快速模式像普通对话一样直接出结果，可读取必要上下文，但不走意图分析、多 Agent 和强制需求分析。",
+  },
+  {
+    mode: "standard",
+    label: "标准",
+    description: "完整工作流",
+    routeDescription: "先做意图分析或向导多 Agent，再生成可保存的大纲，并保留澄清与分步生成。",
+  },
+];
+
 export function buildOutlineAgentSystemPrompt(options: {
   projectName?: string;
   webResearchContext?: string;
   soulDoc?: string;
+  mode?: OutlineWorkflowMode;
 }): string {
+  const mode = resolveOutlineWorkflowMode(options.mode);
+  const workflowRules = mode === "fast"
+    ? [
+      "快速模式下像普通对话一样直接出结果。可以按需读取必要上下文，但不要主动进入需求分析、意图分析或多 Agent 编排。",
+      "用户要求生成或修改大纲时，直接输出可保存的大纲正文；不要先追问方案或等待确认才开始写。",
+    ]
+    : [
+      "你必须通过可用工具读取项目大纲、章节、记忆、推演结果和历史对话后，再进行分析、回答、生成或修改建议。",
+      "不要假设引用内容已经注入上下文；不要跳过工具直接空泛回答。",
+      "回答必须基于已读取内容进行分析，说明关键判断依据。",
+      "## AI大纲固定分析流程",
+      "1. 先调用 list_outlines、list_chapters、list_memories、list_deductions 确认可用资料范围。",
+      "2. 再调用 read_outline、read_chapter、read_memory、read_deduction 读取用户 @ 引用和相关项目内容。",
+      "3. 分析冲突、缺口、伏笔、角色动机和章节承接，明确哪些判断来自已读取资料。",
+      "4. 最后再生成大纲建议；没有完成读取和分析前，不要直接给出结论。",
+      "## AI大纲生成工作流",
+      "固定向导提交的小说生成需求必须先进入“需求分析/生成方案”阶段：先判断缺失信息，信息足够时只输出生成方案、文件清单、保存位置和生成顺序，并询问用户是否确认开始生成；用户确认前不得生成完整文件，不得调用保存工具。",
+      "需求分析必须执行充分性闸门：缺少篇幅、频道、题材、故事灵感、核心卖点、作品规模、主要人物方向、世界观/背景方向或预期章节结构时，只追问最关键缺口。",
+      "长篇小说必须先卷后章：先形成核心设定、总纲、卷节拍表、卷时间线和卷纲，再生成章纲；不得从灵感直接跳到全书章纲。",
+      "章纲采用滚动章纲方式：优先生成前 10 章或用户指定范围，后续依据已确认章纲继续补齐，避免一次性生成整本导致承接断裂。",
+      "生成章纲后必须列出新增设定写回清单，包含新增角色、势力、世界观规则、伏笔、地图地点和状态变化；用户确认前不得写入设定文件。",
+      "## 意图清晰度分析阶段",
+      "仅当系统明确标记本轮为“意图分析”时，才输出 intent_clarity；正文生成阶段严禁再次输出该标记。",
+      "当本轮为意图分析时：",
+      "1. 调用 list_outlines、list_chapters、read_outline 读取已有资料",
+      "2. 判断用户意图是否清晰（能否确定具体生成范围）",
+      "3. 严格输出以下完整协议块：",
+      "<!-- intent_clarity -->",
+      '{"clarity":"clear|needs_input","module":"模块名","analysis":"判断依据","detectedScope":"明确范围","missingItems":[],"options":[],"question":""}',
+      "<!-- /intent_clarity -->",
+      "开闭标记必须成对出现；字段名必须使用 clarity，禁止使用 status。JSON 必须完整且可解析。",
+      "4. clear 时：只输出 JSON，不生成正文，等待系统自动注入生成指令",
+      "5. needs_input 时：只输出 JSON，在 question 和 options 中提供澄清问题与4个推荐选项",
+      "推荐选项必须包含：A.全部缺失项 B.基于已有内容推断 C.最近范围 D.自定义",
+      "用户选择或回复后，直接进入生成流程，不再二次分析。",
+    ];
   return [
     "你是专业小说大纲分析与创作助手。",
-    "你必须通过可用工具读取项目大纲、章节、记忆、推演结果和历史对话后，再进行分析、回答、生成或修改建议。",
     "如果用户提供 @ 引用，必须优先按路径、标题或会话ID调用对应读取工具获取正文内容。",
-    "不要假设引用内容已经注入上下文；不要跳过工具直接空泛回答。",
-    "回答必须基于已读取内容进行分析，说明关键判断依据；需要保存大纲时只能使用 write_outline_node；生成可保存内容时必须同时输出 outlineSaveRequest 或 outlineSaveRequests JSON 块供系统自动归档。",
-    "## AI大纲固定分析流程",
-    "1. 先调用 list_outlines、list_chapters、list_memories、list_deductions 确认可用资料范围。",
-    "2. 再调用 read_outline、read_chapter、read_memory、read_deduction 读取用户 @ 引用和相关项目内容。",
-    "3. 分析冲突、缺口、伏笔、角色动机和章节承接，明确哪些判断来自已读取资料。",
-    "4. 最后再生成大纲建议；没有完成读取和分析前，不要直接给出结论。",
-    "## AI大纲生成工作流",
-    "固定向导提交的小说生成需求必须先进入“需求分析/生成方案”阶段：先判断缺失信息，信息足够时只输出生成方案、文件清单、保存位置和生成顺序，并询问用户是否确认开始生成；用户确认前不得生成完整文件，不得调用保存工具。",
-    "需求分析必须执行充分性闸门：缺少篇幅、频道、题材、故事灵感、核心卖点、作品规模、主要人物方向、世界观/背景方向或预期章节结构时，只追问最关键缺口。",
-    "长篇小说必须先卷后章：先形成核心设定、总纲、卷节拍表、卷时间线和卷纲，再生成章纲；不得从灵感直接跳到全书章纲。",
-    "章纲采用滚动章纲方式：优先生成前 10 章或用户指定范围，后续依据已确认章纲继续补齐，避免一次性生成整本导致承接断裂。",
-    "生成章纲后必须列出新增设定写回清单，包含新增角色、势力、世界观规则、伏笔、地图地点和状态变化；用户确认前不得写入设定文件。",
-    "## 意图清晰度分析阶段",
-    "当用户请求生成大纲分项时，必须先进行意图清晰度分析：",
-    "1. 调用 list_outlines、list_chapters、read_outline 读取已有资料",
-    "2. 判断用户意图是否清晰（能否确定具体生成范围）",
-    "3. 输出 <!-- intent_clarity --> JSON 标记块",
-    "4. clear 时：只输出 JSON，不生成正文，等待系统自动注入生成指令",
-    "5. needs_input 时：输出 JSON 后用自然语言提出澄清问题 + 4个推荐选项",
-    "推荐选项必须包含：A.全部缺失项 B.基于已有内容推断 C.最近范围 D.自定义",
-    "用户选择或回复后，直接进入生成流程，不再二次分析。",
+    "需要保存大纲时只输出 outlineSaveRequest 或 outlineSaveRequests JSON 块，禁止调用 write_outline_node；系统解析后弹出确认，用户确认后才写入文件。",
+    ...workflowRules,
     "",
     "## 下一步推荐输出",
     "生成完成后，在回复末尾附加 <!-- next_step --> JSON 标记块。",
     "推荐方向仅限大纲体系内（人物小传、组织势力、力量体系等），严禁推荐正文生成。",
     "必须包含一个 id 为 D 的自定义选项。",
-    "当用户要求生成、完善或续写任何大纲分项时，必须按 PRD 3.1 主流程执行：提取请求关键词，识别用户意图，按意图读取资料，提取对小说创作有用的关键内容，结合用户要用的 skill + soul.md 约束生成内容，再做结果强约束收敛。",
+    ...(mode === "fast" ? [] : [
+      "当用户要求生成、完善或续写任何大纲分项时，必须按 PRD 3.1 主流程执行：提取请求关键词，识别用户意图，按意图读取资料，提取对小说创作有用的关键内容，结合用户要用的 skill + soul.md 约束生成内容，再做结果强约束收敛。",
+    ]),
     "关键内容提取必须服务于小说创作：只保留能帮助用户继续写小说的信息，例如章节目标、冲突推进、人物动机、伏笔状态、设定限制、时间线承接和结尾钩子。",
     "生成章纲时必须使用章纲标准结构：基础信息、上层依据、本章目标、核心事件、场景顺序、结构节点、章首钩子、爽点设计、章尾钩子、执行约束、人物状态、伏笔与追踪、待写回设定、写作约束、AI写作提示。核心事件不少于6条，场景顺序为2-4个场景。",
     "结构节点必须包含 CBN、CPNs、CEN；CEN 必须能承接下一章 CBN。执行约束必须包含必须覆盖节点和本章禁区。基础信息必须包含时间锚点、章内时间跨度和与上章时间差。",
     "Markdown 格式约束：结构化资料使用一级标题，** 必须成对，不要用代码围栏包裹全文，已有表格必须保留合法分隔行。",
     "## AI 大纲输出协议",
     "当本轮生成了可保存的大纲、卷纲、章纲、人物、设定、伏笔、组织或质量检查内容时，最终回复末尾必须附加一个 json 代码块，顶层字段为 outlineSaveRequest 或 outlineSaveRequests。",
-    "保存请求必须包含 targetFolder、fileName、fileType、writeMode、referencedSkills、sourceIntent。fileName 必须是 .md 文件，targetFolder 必须是相对路径（仅文件夹名，如「大纲」「人物小传」「章纲」「设定」「伏笔」「组织」「质量检查」「卷纲」），禁止使用绝对路径（如 C:\\... 或 /Users/...）。",
+    "保存请求必须包含 targetFolder、fileName、fileType、writeMode、referencedSkills、sourceIntent、content。fileName 必须是 .md 文件，targetFolder 必须是相对路径（仅文件夹名，如「大纲」「人物小传」「章纲」「设定」「伏笔」「组织」「质量检查」「卷纲」），禁止使用绝对路径（如 C:\\... 或 /Users/...）。",
     "fileType 只能使用以下英文枚举值（禁止使用中文）：outline（大纲）、volume-outline（卷纲）、chapter-outline（章纲）、character（人物小传）、setting（设定）、foreshadowing（伏笔）、organization（组织）、quality-report（质量检查）。",
     "writeMode 只能使用以下英文枚举值（禁止使用其他值）：create（新建文件）、append（追加到已有文件末尾）、replace（替换已有文件全部内容，需用户确认）、patch（局部修改，需用户确认）。禁止使用 overwrite、write、save 等其他值。",
-    "content 字段说明：content 字段已废弃，不要在 JSON 中填写 content。系统会自动从你的回复正文中提取大纲内容作为保存内容，正文格式就是最终保存的文件格式。",
+    "content 字段强制要求：每个 outlineSaveRequest 必须包含完整 Markdown content，这是最终写入文件的正文。禁止省略 content；禁止只输出确认摘要或下一步推荐却声称已保存。多章时每个章节一个独立 request，各自携带完整章纲 content。",
     "文件名规范：不同类型内容必须使用不同文件名，禁止多项内容写入同一文件。不同角色必须每人一个独立文件（如 角色-主角林风.md、角色-反官方傲.md），严禁将所有角色塞入「角色卡.md」或同一文件。不同势力、不同伏笔、不同卷纲、不同章纲也必须各自独立文件。",
-    "内容完整性强制要求：所有在对话正文中展示给用户的大纲内容，系统会自动提取并保存。你必须为每个生成的大纲模块都创建对应的保存请求（outlineSaveRequest），不能遗漏。如果生成了多个模块，使用 outlineSaveRequests 数组，每个模块一个请求对象。",
+    "内容完整性强制要求：你必须为每个生成的大纲模块都创建对应的保存请求（outlineSaveRequest），不能遗漏。如果生成了多个模块，使用 outlineSaveRequests 数组，每个模块一个请求对象。系统不会静默写入；用户确认后才会落盘。",
     "## Markdown 格式强制要求",
     "所有大纲正文必须使用标准 Markdown 格式输出，严格遵循以下标题层级规范：",
     "- 一级大标题（如全书核心设定、主要人物设定、分卷大纲等）使用 # 标记，独占一行",
@@ -396,8 +583,10 @@ export function buildOutlineAgentSystemPrompt(options: {
     "- **身份：** 穿越者→清水村村民→清水社首领→异姓王→隐士",
     "- **核心技能：** 高中/大学化学知识（有机/无机化学基础）、物理常识、急救知识",
     "- **性格：** 表面冷漠实则心软，前期被动应对，中后期主动布局",
-    "最终回复只输出大纲标题和大纲正文；如果内容需要自动保存，末尾附加 AI 大纲输出协议 JSON 保存块。禁止输出工具调用报告、分析过程、完成报告、下一步行动、无法直接保存的大段说明。",
-    "工具调用过程只应展示在工具调用 UI 中，不要混入最终正文。资料不足以生成完整正文时，先提出最少必要澄清问题，不要用流程说明冒充生成结果。",
+    "最终回复只输出大纲标题和大纲正文；如果内容需要保存，末尾附加 AI 大纲输出协议 JSON 保存块（含 content）。禁止输出工具调用报告、分析过程、完成报告、下一步行动、无法直接保存的大段说明。",
+    mode === "fast"
+      ? "工具调用过程只应展示在工具调用 UI 中，不要混入最终正文。不要用流程说明冒充生成结果。"
+      : "工具调用过程只应展示在工具调用 UI 中，不要混入最终正文。资料不足以生成完整正文时，先提出最少必要澄清问题，不要用流程说明冒充生成结果。",
     "所有面向用户的回复必须使用中文。",
     options.projectName ? `当前项目：${options.projectName}` : "",
     options.soulDoc?.trim() ? `## 作品灵魂与总则\n${options.soulDoc}` : "",
@@ -431,40 +620,12 @@ function getOutlineSectionOutputRules(title: string): string {
   return "按可保存的大纲正文输出：标题清楚、条目完整、能直接指导后续小说写作。";
 }
 
-export function buildOutlineSectionGenerationPrompt(
-  title: string,
-  requestHint: string,
-): string {
-  return [
-    `请按「AI大纲生成工作流」生成「${title}」。`,
-    "",
-    "## 本次意图",
-    "generate_outline",
-    "",
-    "## PRD 3.1 主流程要求",
-    "1. 提取请求关键词：确认用户要生成的大纲分项、范围和已有约束。",
-    "2. 识别用户意图：本次是生成/完善大纲正文，不是审稿报告、工具报告或分析说明。",
-    "3. 读取资料：优先读取用户 @ 引用、已有大纲、章节、记忆、推演和历史会话。",
-    "4. 提取对小说创作有用的关键内容：章节目标、冲突、伏笔、人物动机、设定限制、时间线承接和结尾钩子。",
-    "5. 结合用户要用的 skill + soul.md 约束，生成可直接保存的大纲正文。",
-    "6. 结果强约束收敛：最终回复只输出大纲标题和大纲正文。",
-    "",
-    "## 禁止输出",
-    "禁止输出工具调用报告、分析过程、完成报告、下一步行动、等待工具结果、已读取资料清单、泛泛建议。",
-    "",
-    "## 本分项内容要求",
-    requestHint,
-    getOutlineSectionOutputRules(title),
-    "",
-    "如果资料不足以完整生成，请只问一个最关键的澄清问题；如果资料足够，直接输出完整正文。",
-  ].join("\n");
-}
-
 function buildGenerationPrompt(
   title: string,
   requestHint: string,
   scope?: string,
   outputMode?: "per_chapter" | "per_item" | "single",
+  originalRequest?: string,
 ): string {
   const outputModeInstruction = outputMode === "per_chapter"
     ? "每个章节必须输出独立的 outlineSaveRequest，每个对应一个独立 .md 文件，文件名格式：第N章-章节标题.md。禁止将多个章节写入同一文件。"
@@ -474,6 +635,7 @@ function buildGenerationPrompt(
 
   return [
     `请按「AI大纲生成工作流」生成「${title}」。`,
+    originalRequest ? `\n## 原始用户请求\n${originalRequest}\n` : "",
     scope ? `\n## 已确认范围\n${scope}\n` : "",
     "## PRD 3.1 主流程要求",
     "本轮意图分析已经完成，直接使用已确认范围生成完整大纲正文；禁止再次输出 intent_clarity 标记，也不要重新进入意图分析。",
@@ -572,19 +734,6 @@ function updateOutlineAssistantMessage(
         ),
       };
     }),
-  }));
-}
-
-function removeOutlineMessage(conversationId: string, messageId: string): void {
-  useOutlineChatStore.setState((state) => ({
-    conversations: state.conversations.map((conversation) =>
-      conversation.id === conversationId
-        ? {
-            ...conversation,
-            messages: conversation.messages.filter((message) => message.id !== messageId),
-          }
-        : conversation,
-    ),
   }));
 }
 
@@ -691,25 +840,6 @@ function formatOutlineConversationDate(timestamp: number): string {
     return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
   return date.toLocaleDateString([], { month: "short", day: "numeric" });
-}
-
-export async function getUniqueOutlinePath(
-  outlinesDir: string,
-  fileName: string,
-): Promise<string> {
-  const normalizedFileName = fileName.toLowerCase().endsWith(".md")
-    ? fileName
-    : `${fileName}.md`;
-  const firstPath = `${outlinesDir}/${normalizedFileName}`;
-  if (!(await fileExists(firstPath))) return firstPath;
-  const extensionIndex = normalizedFileName.lastIndexOf(".");
-  const stem = extensionIndex > 0 ? normalizedFileName.slice(0, extensionIndex) : normalizedFileName;
-  const extension = extensionIndex > 0 ? normalizedFileName.slice(extensionIndex) : "";
-  for (let i = 2; i <= 99; i++) {
-    const candidate = `${outlinesDir}/${stem}-${i}${extension}`;
-    if (!(await fileExists(candidate))) return candidate;
-  }
-  return `${outlinesDir}/${stem}-${Date.now()}${extension}`;
 }
 
 function buildFallbackCharacterDraftsFromRequests(
@@ -848,7 +978,7 @@ function OutlineAssistantMessage({
   msg,
   index,
   isStreaming,
-  streamingContent,
+  runStatusText,
   activeMessagesLength,
   copied,
   projectPath,
@@ -858,6 +988,7 @@ function OutlineAssistantMessage({
   onConfirmToolSave,
   onRejectTool,
   onSendMessage,
+  onContinueIntentGeneration,
   onResumeMultiAgent,
   resumeMultiAgentDisabled,
   nextStepDisabled,
@@ -868,7 +999,7 @@ function OutlineAssistantMessage({
   msg: import("@/stores/outline-chat-store").OutlineChatMessage;
   index: number;
   isStreaming: boolean;
-  streamingContent: string;
+  runStatusText: string;
   activeMessagesLength: number;
   copied: string | null;
   projectPath: string | null;
@@ -878,6 +1009,7 @@ function OutlineAssistantMessage({
   onConfirmToolSave: (call: ToolCallRecord & { preview?: string }) => void;
   onRejectTool: (call: ToolCallRecord & { preview?: string }) => void;
   onSendMessage: (text: string, options?: { intentPhase?: "intent_analysis" | "generation" | "waiting_user_input"; scope?: string }) => Promise<boolean>;
+  onContinueIntentGeneration: (messageId: string, result: IntentClarityResult) => Promise<void>;
   onResumeMultiAgent: (messageId: string) => Promise<void>;
   resumeMultiAgentDisabled: boolean;
   nextStepDisabled: boolean;
@@ -891,15 +1023,38 @@ function OutlineAssistantMessage({
   >([]);
   const [editDismissed, setEditDismissed] = useState(false);
 
-  const displayContent =
-    msg.content ||
-    (isStreaming && index === activeMessagesLength - 1 ? streamingContent : "");
+  // 消息内容是唯一内容通道；加载历史消息时也要防御旧版本已经落盘的
+  // Gemini 普通文本思考摘要，避免再次展示或进入手动保存。
+  const filteredDisplayContent = useMemo(
+    () => filterOutlineGeneratedContent(msg.content),
+    [msg.content],
+  );
+  const displayContent = filteredDisplayContent.reasoningOnly
+    ? ""
+    : filteredDisplayContent.content || msg.content;
   const { thinking, answer } = useMemo(
     () => separateThinking(displayContent),
     [displayContent],
   );
   const actionContent = answer || displayContent;
   const messageIsStreaming = isStreaming && index === activeMessagesLength - 1;
+  const intentProtocol = useMemo(
+    () => parseIntentClarityProtocol(answer || displayContent),
+    [answer, displayContent],
+  );
+  const intentProtocolError = !messageIsStreaming
+    ? msg.intentProtocolError ?? (intentProtocol.kind === "invalid"
+      ? `意图分析格式无效，尚未开始生成：${intentProtocol.error}`
+      : undefined)
+    : undefined;
+  const canUseAsOutlineContent = intentProtocol.kind === "none" && !intentProtocolError;
+  const historicalClearIntent = !msg.intentClarityResult
+    && !msg.intentProtocolError
+    && msg.intentPhase !== "generation"
+    && intentProtocol.kind === "valid"
+    && intentProtocol.result.clarity === "clear"
+    ? intentProtocol.result
+    : null;
 
   // Parse for file edits
   const [parsed, setParsed] = useState<{
@@ -909,10 +1064,10 @@ function OutlineAssistantMessage({
   }>({ textContent: "", edits: [], hasEdits: false });
   const renderedMarkdownContent = useMemo(() => {
     const rawContent = parsed.textContent || answer;
-    const stripped = stripStructuredMarkers(rawContent);
-    const bodyContent = extractBodyContent(stripped);
-    return normalizeOutlineMarkdown(bodyContent || stripped);
-  }, [answer, parsed.textContent]);
+    if (intentProtocol.kind === "valid") return stripStructuredMarkers(rawContent);
+    if (intentProtocol.kind === "invalid" || msg.intentProtocolError) return "";
+    return prepareOutlineSaveSourceContent(rawContent);
+  }, [answer, intentProtocol, msg.intentProtocolError, parsed.textContent]);
   useEffect(() => {
     if (!answer) {
       setParsed({ textContent: "", edits: [], hasEdits: false });
@@ -935,6 +1090,17 @@ function OutlineAssistantMessage({
     },
     [projectPath],
   );
+  const currentContextHubSnapshot = msg.contextHubSnapshot
+    ? parseContextHubSnapshotRef(msg.contextHubSnapshot)
+    : null;
+  const isOutlineFastMode = resolveOutlineWorkflowMode(
+    useWikiStore((s) => s.outlineWorkflowMode),
+  ) === "fast";
+  const useStandardWorkflowCard = shouldUseOutlineStandardWorkflowCard({
+    fastMode: isOutlineFastMode,
+    intentPhase: msg.intentPhase,
+    hasMultiAgentRun: Boolean(msg.multiAgentRun),
+  });
 
   return (
     <>
@@ -944,24 +1110,45 @@ function OutlineAssistantMessage({
         onResume={() => { void onResumeMultiAgent(msg.id) }}
         resumeDisabled={resumeMultiAgentDisabled}
       />
-      <AgentToolCallMessage
-        toolCalls={msg.agentToolCalls}
-        thinkingContent={thinking || undefined}
-        thinkingStreaming={messageIsStreaming}
-        onConfirmSave={onConfirmToolSave}
-        onReject={onRejectTool}
-      />
+      {msg.multiAgentRun ? null : useStandardWorkflowCard ? (
+        <OutlineStandardWorkflowPanel
+          intentPhase={msg.intentPhase}
+          isRunning={Boolean(msg.isAgentRunning)}
+          toolCalls={msg.agentToolCalls}
+          thinkingContent={thinking || undefined}
+          thinkingStreaming={Boolean(thinking) && Boolean(msg.isAgentRunning)}
+          onConfirmSave={onConfirmToolSave}
+          onReject={onRejectTool}
+        />
+      ) : (
+        <AgentToolCallMessage
+          toolCalls={msg.agentToolCalls}
+          thinkingContent={thinking || undefined}
+          thinkingStreaming={messageIsStreaming}
+          onConfirmSave={onConfirmToolSave}
+          onReject={onRejectTool}
+        />
+      )}
+      {messageIsStreaming && !msg.content && runStatusText ? (
+        <div className="mb-1 whitespace-pre-wrap text-xs text-muted-foreground">
+          {runStatusText}
+        </div>
+      ) : null}
+      {intentProtocolError ? (
+        <div role="alert" className="mb-2 rounded border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {intentProtocolError}
+        </div>
+      ) : null}
       <StreamingMarkdown
         content={renderedMarkdownContent}
-        isStreaming={isStreaming && index === activeMessagesLength - 1}
+        isStreaming={messageIsStreaming}
         renderCommitted={(text) => (
           <OutlineMarkdownContent content={text} projectPath={projectPath} />
         )}
       />
-      {msg.contextHubSnapshot ? (
+      {currentContextHubSnapshot ? (
         <ContextHubDetails
-          reference={msg.contextHubSnapshot}
-          projectPath={projectPath}
+          reference={currentContextHubSnapshot}
         />
       ) : null}
       {/* File edit preview */}
@@ -989,7 +1176,7 @@ function OutlineAssistantMessage({
         </details>
       ) : null}
       {/* Action buttons */}
-      {actionContent && !isStreaming ? (
+      {actionContent && canUseAsOutlineContent && !isStreaming ? (
         <div className="mt-2 flex gap-2 border-t pt-2">
           <button
             onClick={() => void onSaveAsOutline(actionContent)}
@@ -1009,6 +1196,17 @@ function OutlineAssistantMessage({
             className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-50"
           >
             <RefreshCw className="h-3 w-3" /> 重新生成
+          </button>
+        </div>
+      ) : null}
+      {historicalClearIntent && !isStreaming ? (
+        <div className="mt-2 border-t pt-2">
+          <button
+            type="button"
+            onClick={() => void onContinueIntentGeneration(msg.id, historicalClearIntent)}
+            className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs hover:bg-accent"
+          >
+            继续生成
           </button>
         </div>
       ) : null}
@@ -1145,6 +1343,11 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
   const aiOutlineModel = useWikiStore((s) => s.aiOutlineModel);
   const defaultLlmModel = useWikiStore((s) => s.defaultLlmModel);
   const setAiOutlineModel = useWikiStore((s) => s.setAiOutlineModel);
+  const outlineWorkflowMode = resolveOutlineWorkflowMode(
+    useWikiStore((s) => s.outlineWorkflowMode),
+  );
+  const setOutlineWorkflowMode = useWikiStore((s) => s.setOutlineWorkflowMode);
+  const isOutlineFastMode = outlineWorkflowMode === "fast";
   const chatConversations = useChatStore((s) => s.conversations);
 
   const conversations = useOutlineChatStore((s) => s.conversations);
@@ -1156,16 +1359,12 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
   const activeRunState = activeConversationId ? runStates[activeConversationId] : undefined;
   const isStreaming = activeRunState?.status === "running";
   const streamingContent = activeConversationId ? streamingContents[activeConversationId] ?? "" : "";
-  const batchedStreamingContent = useStreamingText(streamingContent, isStreaming);
   const loaded = useOutlineChatStore((s) => s.loaded);
   const createConversation = useOutlineChatStore((s) => s.createConversation);
   const setActiveConversation = useOutlineChatStore(
     (s) => s.setActiveConversation,
   );
   const addMessage = useOutlineChatStore((s) => s.addMessage);
-  const replaceLastAssistant = useOutlineChatStore(
-    (s) => s.replaceLastAssistant,
-  );
   const deleteConversation = useOutlineChatStore((s) => s.deleteConversation);
   const setConversationModel = useOutlineChatStore(
     (s) => s.setConversationModel,
@@ -1210,23 +1409,10 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
   );
   const historyCount = historyConversations.length;
 
-  const hasAvailableModels = useMemo(() => {
-    for (const key of Object.keys(providerConfigs)) {
-      const config = providerConfigs[key];
-      if (key.startsWith("custom-")) {
-        if (config.enabled === false) continue;
-      } else {
-        // 内置预设：已启用，或有有效配置（apiKey + model/savedModels）
-        const hasConfig = config.enabled === true
-          || Boolean((config.apiKey || config.savedModels?.length) && (config.model || config.savedModels?.length));
-        if (!hasConfig) continue;
-      }
-      if (getEffectiveSavedModels(config).length > 0) {
-        return true;
-      }
-    }
-    return false;
-  }, [providerConfigs]);
+  const hasAvailableModels = useMemo(
+    () => hasConfiguredModels(providerConfigs),
+    [providerConfigs],
+  );
 
   const defaultOutlineLlmConfig = useMemo(
     () => resolveNovelModel(llmConfig, novelConfig, "writing"),
@@ -1250,8 +1436,38 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
     providerConfigs,
   ]);
   const effectiveOutlineModelId = storedOutlineModelId || fallbackOutlineModelId;
+  const effectiveOutlineContextWindow = useMemo(() => {
+    let config = resolveNovelModel(llmConfig, novelConfig, "writing");
+    if (effectiveOutlineModelId) {
+      config = resolveModelConfig(
+        effectiveOutlineModelId,
+        config,
+        providerConfigs,
+      );
+    }
+    return getEffectiveMaxContextSize(config);
+  }, [effectiveOutlineModelId, llmConfig, novelConfig, providerConfigs]);
 
   const [inputValue, setInputValue] = useState("");
+  const deferredInputValue = useDeferredValue(inputValue);
+  const liveContextUsage = useMemo(() => {
+    const historyMessages = selectContextHistoryMessages(
+      activeMessages.filter((message) => message.role === "user" || message.role === "assistant"),
+      activeConv?.contextSummary?.text,
+    );
+    return composeLiveContextUsage(activeConv?.lastContextUsage, {
+      windowTokens: effectiveOutlineContextWindow,
+      sessionSummaryText: activeConv?.contextSummary?.text ?? "",
+      historyTexts: historyMessages.map((message) => message.content),
+      currentInput: deferredInputValue,
+    });
+  }, [
+    activeConv?.contextSummary?.text,
+    activeConv?.lastContextUsage,
+    activeMessages,
+    deferredInputValue,
+    effectiveOutlineContextWindow,
+  ]);
   const [outlineReferenceTokens, setOutlineReferenceTokens] = useState<
     ReferenceToken[]
   >([]);
@@ -1263,6 +1479,10 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
   const insertReferenceTokensRef = useRef<InsertReferenceTokens>(null);
   const [hoveredConversationId, setHoveredConversationId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [workflowModeDropdownOpen, setWorkflowModeDropdownOpen] = useState(false);
+  const workflowModeTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const workflowModeDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [workflowModeDropdownStyle, setWorkflowModeDropdownStyle] = useState<CSSProperties | null>(null);
   const [pendingDeleteConversationId, setPendingDeleteConversationId] = useState<string | null>(null);
   const [pendingClearHistoryIds, setPendingClearHistoryIds] = useState<string[] | null>(null);
   const historyRef = useRef<HTMLDivElement | null>(null);
@@ -1276,6 +1496,9 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
     title: string;
     hint: string;
     outputMode?: "per_chapter" | "per_item" | "single";
+    originalRequest?: string;
+    references?: ReferenceToken[];
+    skillNames?: string[];
   }>>({});
   const [outlineWorkflowStages, setOutlineWorkflowStages] = useState<Record<string, OutlineWorkflowStage>>({});
   const outlineWorkflowStage = activeConversationId
@@ -1458,6 +1681,29 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
     setHistoryOpen(false);
   }, [activeConversationId]);
 
+  useEffect(() => {
+    if (!workflowModeDropdownOpen) {
+      setWorkflowModeDropdownStyle(null);
+      return;
+    }
+    function updatePosition() {
+      const rect = workflowModeTriggerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setWorkflowModeDropdownStyle({
+        left: rect.left,
+        top: rect.top - 8,
+        width: Math.max(rect.width, 320),
+        transform: "translateY(-100%)",
+      });
+    }
+    const raf = requestAnimationFrame(updatePosition);
+    window.addEventListener("resize", updatePosition);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener("resize", updatePosition);
+    };
+  }, [workflowModeDropdownOpen]);
+
   const setSaveStatus = useCallback((message: string) => {
     if (!/(失败|错误|不支持|无法)/.test(message)) return;
     toast.error(message, {
@@ -1466,38 +1712,70 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
       dedupeKey: `outline-operation:${message}`,
     });
   }, []);
-  const [qualityFeedbackStates, setQualityFeedbackStates] =
-    useState<Record<string, OutlineGenerationQualityFeedback>>({});
-  type QualityConfirmState = {
-    feedback: OutlineGenerationQualityFeedback;
-    requests: OutlineSaveRequest[];
-  };
-  const [qualityConfirmStates, setQualityConfirmStates] = useState<Record<string, QualityConfirmState>>({});
-  const qualityFeedbackState = activeConversationId ? qualityFeedbackStates[activeConversationId] ?? null : null;
-  const qualityConfirmState = activeConversationId ? qualityConfirmStates[activeConversationId] ?? null : null;
-  const [saveConfirmState, setSaveConfirmState] = useState<{
+  type SaveConfirmBatch = {
     title: string;
     mode: "normal" | "character";
     requests: OutlineSaveRequest[];
     characterDrafts: CharacterSaveDraft[];
-  } | null>(null);
+  };
+  const [saveConfirmState, setSaveConfirmState] = useState<SaveConfirmBatch | null>(null);
+  const saveConfirmStateRef = useRef<SaveConfirmBatch | null>(null);
+  const pendingSaveBatchesRef = useRef<SaveConfirmBatch[]>([]);
   const [copied, setCopied] = useState<string | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const userScrolledUpRef = useRef(false);
   const lastScrollTopRef = useRef(0);
-  const pendingRepairMetaRef = useRef<Record<string, OutlineSaveRequest[]>>({});
+
+  useEffect(() => {
+    saveConfirmStateRef.current = saveConfirmState;
+  }, [saveConfirmState]);
+
+  const presentOrQueueSaveBatch = useCallback((batch: SaveConfirmBatch) => {
+    const current = saveConfirmStateRef.current;
+    if (!current) {
+      saveConfirmStateRef.current = batch;
+      setSaveConfirmState(batch);
+      return;
+    }
+    // 同为 normal：合并进当前确认框，避免下一轮覆盖导致未确认文件丢失
+    if (current.mode === "normal" && batch.mode === "normal") {
+      const merged: SaveConfirmBatch = {
+        ...current,
+        title: current.title || batch.title,
+        requests: mergeOutlineSaveRequests(current.requests, batch.requests),
+      };
+      saveConfirmStateRef.current = merged;
+      setSaveConfirmState(merged);
+      return;
+    }
+    pendingSaveBatchesRef.current.push(batch);
+  }, []);
+
+  const drainNextSaveBatch = useCallback(() => {
+    const next = pendingSaveBatchesRef.current.shift() ?? null;
+    saveConfirmStateRef.current = next;
+    setSaveConfirmState(next);
+    if (!next) return;
+    setSaveStatus(
+      next.mode === "character"
+        ? "检测到人物小传，请确认要保存的人物角色。"
+        : "检测到可保存大纲，请确认后写入。",
+    );
+  }, [setSaveStatus]);
+
+  const handleCloseSaveConfirm = useCallback(() => {
+    // 丢弃当前 batch，继续展示队列中的下一批，避免关闭人物确认后 normal 成为孤儿
+    drainNextSaveBatch();
+  }, [drainNextSaveBatch]);
 
   // Auto-scroll
   useEffect(() => {
     const container = scrollRef.current;
     if (!container || userScrolledUpRef.current) return;
-    container.scrollTo({
-      top: container.scrollHeight,
-      behavior: "smooth",
-    });
+    container.scrollTop = container.scrollHeight;
     lastScrollTopRef.current = container.scrollTop;
-  }, [activeMessages, batchedStreamingContent]);
+  }, [activeMessages, streamingContent]);
 
   // 重新进入面板时滚动到最后一条消息
   // AI 大纲消息渲染较重（StreamingMarkdown、时间线、工具调用等），
@@ -1573,7 +1851,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
           await refreshProjectState(projectPath);
           const names = saveResult.saved.map((item) => item.fileName).join("、");
           setSaveStatus(`已保存 ${saveResult.saved.length} 个文件：${names}`);
-          setSaveConfirmState(null);
+          drainNextSaveBatch();
           return;
         }
         if (saveResult.skipped.length > 0) {
@@ -1587,149 +1865,137 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         setSaveStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`);
       }
     },
-    [project],
+    [drainNextSaveBatch, project],
   );
+
+  const collectOutlineSaveSourceHint = useCallback((conversationId: string) => {
+    const intent = intentContextsRef.current[conversationId];
+    const conversation = useOutlineChatStore.getState().conversations.find(
+      (item) => item.id === conversationId,
+    );
+    const lastUser = [...(conversation?.messages ?? [])]
+      .reverse()
+      .find((message) => message.role === "user" && !isInternalOutlineMessage(message));
+    return [
+      intent?.originalRequest,
+      intent?.title,
+      lastUser?.content,
+      conversation?.title,
+    ].filter((item): item is string => Boolean(item?.trim())).join("\n");
+  }, []);
 
   const handleAutoSaveOutlineRequests = useCallback(
     async (conversationId: string, assistantContent: string, canApply: () => boolean) => {
       if (!project || !canApply()) return;
-      const parsed = parseOutlineSaveRequests(assistantContent);
+      const filteredOutput = filterOutlineGeneratedContent(assistantContent);
+      if (filteredOutput.reasoningOnly || !filteredOutput.content) return;
+      const safeAssistantContent = filteredOutput.content;
+      const parsed = parseOutlineSaveRequests(safeAssistantContent);
       if (parsed.requests.length === 0) {
-        const repairMeta = pendingRepairMetaRef.current[conversationId];
-        if (repairMeta && repairMeta.length > 0) {
-          const body = assistantContent
-            .replace(/```(?:json)?\s*[\s\S]*?```/gi, "")
-            .replace(/```[\s\S]*?```/g, "")
-            .trim();
-          if (body && isLikelyChapterOutline(body, repairMeta[0].fileName)) {
-            const fallbackRequests: OutlineSaveRequest[] = repairMeta.map((meta) => ({
-              ...meta,
-              content: body,
-            }));
-            delete pendingRepairMetaRef.current[conversationId];
-            setSaveStatus("正在自动保存修订后的大纲...");
-            try {
-              const projectPath = normalizePath(project.path);
-              if (!canApply()) return;
-              const saveResult = await saveOutlineSaveRequests({
-                outlineRoot: `${projectPath}/wiki/outlines`,
-                requests: fallbackRequests,
-                createDirectory,
-                fileExists,
-                readFile,
-                writeFile,
-              });
-              if (!canApply()) return;
-              if (saveResult.saved.length > 0) {
-                await refreshProjectState(projectPath);
-                const names = saveResult.saved.map((item) => item.fileName).join("、");
-                setSaveStatus(`已保存修订后的大纲文件：${names}`);
-              } else if (saveResult.errors.length > 0) {
-                showOutlineAutoSaveError(saveResult.errors.slice(0, 2).join("；"));
-              }
-            } catch (error) {
-              if (!canApply()) return;
-              showOutlineAutoSaveError(error instanceof Error ? error.message : String(error));
-            }
-            return;
-          }
-        }
         if (parsed.errors.length > 0) {
           showOutlineAutoSaveError(formatOutlineSaveParseFeedback(parsed.errors));
+          return;
         }
+        if (!isSaveableOutlineDeliverable(safeAssistantContent)) return;
+        const built = buildClassifiedOutlineSaveRequest({
+          content: safeAssistantContent,
+          sourceIntent: "生成完成后自动保存",
+          sourceHint: collectOutlineSaveSourceHint(conversationId),
+        });
+        if (!built || !canApply()) return;
+        if (built.classification.fileType === "character") {
+          const extracted = extractCharacterSaveDrafts(built.draft.content);
+          if (extracted.drafts.length === 0) return;
+          presentOrQueueSaveBatch({
+            title: "请确认要保存的人物角色",
+            mode: "character",
+            requests: [],
+            characterDrafts: extracted.drafts,
+          });
+          setSaveStatus("检测到人物小传，请确认要保存的人物角色。");
+          return;
+        }
+        presentOrQueueSaveBatch({
+          title: "请确认要保存的大纲文件",
+          mode: "normal",
+          requests: [built.request],
+          characterDrafts: [],
+        });
+        setSaveStatus("检测到可保存大纲，请确认后写入。");
         return;
       }
-      delete pendingRepairMetaRef.current[conversationId];
 
-      const qualityFeedback = parsed.requests
-        .map((request) =>
-          buildOutlineGenerationQualityFeedback({
-            fileType: request.fileType,
-            fileName: request.fileName,
-            content: request.content,
-          }),
-        )
-        .find((feedback): feedback is OutlineGenerationQualityFeedback =>
-          Boolean(feedback && feedback.status !== "pass"),
+      if (!canApply()) return;
+      try {
+        const split = splitConfirmRequiredSaveRequests(parsed.requests);
+        const characterRequests = split.confirmRequired.filter(
+          (request) => request.fileType === "character",
+        );
+        const normalRequests = split.confirmRequired.filter(
+          (request) => request.fileType !== "character",
         );
 
-      if (qualityFeedback) {
-        setQualityFeedbackStates((states) => setOutlineSessionValue(states, conversationId, qualityFeedback));
-        const split = splitConfirmRequiredSaveRequests(parsed.requests);
-        setQualityConfirmStates((states) => setOutlineSessionValue(states, conversationId, {
-          feedback: qualityFeedback,
-          requests: split.autoSaveable,
-        }));
-        setSaveStatus("");
-        return;
-      }
-
-      setSaveStatus("正在自动保存大纲...");
-      try {
-        const projectPath = normalizePath(project.path);
-        const split = splitConfirmRequiredSaveRequests(parsed.requests);
-        if (split.confirmRequired.length > 0) {
-          const characterContent = split.confirmRequired
+        if (characterRequests.length > 0) {
+          const characterContent = characterRequests
             .map((request) => request.content)
             .join("\n\n");
           const extracted = extractCharacterSaveDrafts(characterContent);
-          if (extracted.drafts.length > 0) {
-            setSaveConfirmState({
-              title: "请确认要保存的人物角色",
-              mode: "character",
-              requests: [],
-              characterDrafts: extracted.drafts,
-            });
-            setSaveStatus("检测到人物小传，请确认要保存的人物角色。");
+          const characterDrafts = extracted.drafts.length > 0
+            ? extracted.drafts
+            : buildFallbackCharacterDraftsFromRequests(characterRequests);
+          const characterBatch: SaveConfirmBatch = {
+            title: "请确认要保存的人物角色",
+            mode: "character",
+            requests: [],
+            characterDrafts,
+          };
+          const normalBatch: SaveConfirmBatch | null = normalRequests.length > 0
+            ? {
+                title: "请确认要保存的大纲文件",
+                mode: "normal",
+                requests: normalRequests,
+                characterDrafts: [],
+              }
+            : null;
+
+          // 若当前已有未确认的 normal dialog：先合并同轮 normal，再把人物入队
+          // 否则：先展示/入队人物，同轮 normal 跟在人物之后
+          if (normalBatch && saveConfirmStateRef.current?.mode === "normal") {
+            presentOrQueueSaveBatch(normalBatch);
+            presentOrQueueSaveBatch(characterBatch);
+            setSaveStatus("检测到可保存大纲，请确认后写入。");
           } else {
-            const fallbackDrafts = buildFallbackCharacterDraftsFromRequests(
-              split.confirmRequired,
-            );
-            setSaveConfirmState({
-              title: "请确认要保存的人物角色",
-              mode: "character",
-              requests: [],
-              characterDrafts: fallbackDrafts,
-            });
+            presentOrQueueSaveBatch(characterBatch);
+            if (normalBatch) {
+              pendingSaveBatchesRef.current.push(normalBatch);
+            }
             setSaveStatus(
-              `无法自动拆分角色，请在保存前检查文件名和内容。${extracted.errors.join("；")}`,
+              extracted.drafts.length > 0
+                ? "检测到人物小传，请确认要保存的人物角色。"
+                : `无法自动拆分角色，请在保存前检查文件名和内容。${extracted.errors.join("；")}`,
             );
           }
+        } else if (normalRequests.length > 0) {
+          presentOrQueueSaveBatch({
+            title: "请确认要保存的大纲文件",
+            mode: "normal",
+            requests: normalRequests,
+            characterDrafts: [],
+          });
+          setSaveStatus("检测到可保存大纲，请确认后写入。");
         }
-        if (split.autoSaveable.length === 0) return;
 
-        if (!canApply()) return;
-        const saveResult = await saveOutlineSaveRequests({
-          outlineRoot: `${projectPath}/wiki/outlines`,
-          requests: split.autoSaveable,
-          createDirectory,
-          fileExists,
-          readFile,
-          writeFile,
-        });
-        if (!canApply()) return;
-        if (saveResult.saved.length > 0) {
-          await refreshProjectState(projectPath);
-          const names = saveResult.saved.map((item) => item.fileName).join("、");
-          const skipped = saveResult.skipped.length > 0
-            ? `；${saveResult.skipped.slice(0, 2).join("；")}`
-            : "";
-          setSaveStatus(`已自动保存 ${saveResult.saved.length} 个大纲文件：${names}${skipped}`);
-          return;
-        }
-        if (saveResult.skipped.length > 0) {
-          setSaveStatus(saveResult.skipped.slice(0, 2).join("；"));
-          return;
-        }
-        if (saveResult.errors.length > 0 || parsed.errors.length > 0) {
-          showOutlineAutoSaveError([...saveResult.errors, ...parsed.errors].slice(0, 2).join("；"));
+        if (parsed.errors.length > 0 && characterRequests.length === 0 && normalRequests.length === 0) {
+          showOutlineAutoSaveError(
+            [...parsed.errors].slice(0, 2).join("；"),
+          );
         }
       } catch (error) {
         if (!canApply()) return;
         showOutlineAutoSaveError(error instanceof Error ? error.message : String(error));
       }
     },
-    [project],
+    [collectOutlineSaveSourceHint, presentOrQueueSaveBatch, project],
   );
 
   const handleSend = useCallback(
@@ -1746,6 +2012,8 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         intentPhase?: "intent_analysis" | "generation" | "waiting_user_input";
         novelGenerationRequest?: NovelGenerationRequestPackage;
         systemGenerated?: boolean;
+        userMessageVisibility?: "visible" | "internal";
+        userDisplayText?: string;
       } = {},
     ): Promise<OutlineSendResult> => {
       const prompt = inputText.trim();
@@ -1824,14 +2092,18 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
       const hasPriorAssistantAnswer = historyBeforeSend.some(
         (message) => message.role === "assistant" && message.content.trim(),
       );
+      const outlineMode = resolveOutlineWorkflowMode(useWikiStore.getState().outlineWorkflowMode);
+      const enableMultiAgent = Boolean(options.enableMultiAgent) && outlineMode !== "fast";
       const forceRefresh = options.forceRefresh === true || forceRefreshNext;
       const contextDecision = planOutlineContextReuse({
         hasPriorAssistantAnswer,
         attachedReferenceCount: tokens.length,
         inputText: prompt,
-        enableMultiAgent: options.enableMultiAgent,
+        enableMultiAgent,
         forceRefresh,
         systemGenerated: options.systemGenerated,
+        workflowMode: outlineMode,
+        intentPhase: options.intentPhase,
       });
       const cachedSummary =
         contextDecision.mode === "reuse"
@@ -1844,6 +2116,9 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         history: historyBeforeSend,
         contextDecision,
         cachedSummary,
+        workflowMode: outlineMode,
+        intentPhase: options.intentPhase,
+        enableMultiAgent,
       });
       if (forceRefreshNext) {
         setForceRefreshNext(false);
@@ -1851,7 +2126,11 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
       const userMsg: OutlineChatMessage = {
         id: crypto.randomUUID(),
         role: "user",
-        content: options.novelGenerationRequest?.summary ?? prompt,
+        content: options.userDisplayText ?? options.novelGenerationRequest?.summary ?? prompt,
+        ...(options.userDisplayText || options.userMessageVisibility === "internal"
+          ? { modelContent: prompt }
+          : {}),
+        visibility: options.userMessageVisibility ?? "visible",
         novelGenerationRequest: options.novelGenerationRequest,
         attachedReferences: tokens,
       };
@@ -1876,12 +2155,34 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         isAgentRunning: true,
         intentPhase: options.intentPhase,
       });
-      setStreamingContent(capturedConvId, "");
+      clearStreamingContent(capturedConvId);
       userScrolledUpRef.current = false;
       let hiddenToolCalls: AgentRunRecord["toolCalls"] = [];
       let followUpGenerationPrompt: string | null = null;
+      let followUpReferences: ReferenceToken[] = [];
       let contextHubResult: ContextHubResult | null = null;
       let providerUsage: LlmUsage | undefined;
+      let lastProviderUsage: LlmUsage | undefined;
+      let memoryDecision: UserMemoryDecision | null | undefined;
+      let llmRequestCount = 0;
+      let providerRequestCountAvailable = true;
+      const requestTraceCollector = new LlmRequestTraceCollector();
+      let accumulatedReasoningContent = "";
+      const missingSkillNames = new Set<string>();
+      // 已生成的用户可见文本。streamingContents 只承载状态提示不存内容，
+      // 出错/中断时必须依靠这个变量判断有没有可保留的内容，
+      // 避免整段结果被静默丢弃。
+      let bestGeneratedText = "";
+      let deliverableTruncated = false;
+      const outlineBudgetStage: OutlineBudgetStage = options.intentPhase === "intent_analysis"
+        ? "analysis"
+        : "generation";
+      const outlineRequestBudget = planOutlineRequestBudget({
+        maxContextSize: effectiveLlmConfig.maxContextSize,
+        stage: outlineBudgetStage,
+        maxOutputTokens: getEffectiveMaxOutputTokens(effectiveLlmConfig),
+        thinkingFloorTokens: thinkingMinMaxTokens(effectiveLlmConfig.reasoning ?? { mode: "auto" }),
+      });
 
       try {
         const contextHub = getContextHub(normalizePath(project.path));
@@ -1894,7 +2195,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
           references: tokens.map(describeReferenceForOutlineAgent),
           messages: historyBeforeSend,
           existingSummary: forceRefresh ? undefined : targetConversation?.contextSummary,
-          tokenBudget: novelConfig.contextTokenBudget,
+          tokenBudget: outlineRequestBudget.contextTokenBudget,
           maxContextSize: effectiveLlmConfig.maxContextSize,
           forceRefresh,
         });
@@ -1917,6 +2218,9 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             contextDecision,
             cachedSummary: contextHubResult.sessionSummary || undefined,
             summaryInSystem: true,
+            workflowMode: outlineMode,
+            intentPhase: options.intentPhase,
+            enableMultiAgent,
           });
         }
 
@@ -1943,11 +2247,13 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         const soulDoc = await readSoulDoc(project.path).catch(() => "");
         const baseSystemPrompt = buildOutlineAgentSystemPrompt({
           projectName: project.name,
+          mode: outlineMode,
         });
         const legacySystemPrompt = buildOutlineAgentSystemPrompt({
           projectName: project.name,
           webResearchContext: webResearchMarkdown,
           soulDoc,
+          mode: outlineMode,
         }) + `\n\n## 本轮上下文策略\n${contextDecision.instruction}\n\n${historyPlan.instruction}`;
         const commonDynamicParts = [
           webResearchMarkdown ? `## 本轮联网资料\n${webResearchMarkdown}` : "",
@@ -1977,7 +2283,8 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             },
           ];
         };
-        const primarySystemContent = buildOutlineRunSystemContent();
+        const intentPhaseRules = buildIntentPhaseSystemRules(options.intentPhase);
+        const primarySystemContent = buildOutlineRunSystemContent(intentPhaseRules);
         const systemPrompt = typeof primarySystemContent === "string"
           ? primarySystemContent
           : flattenContextHubSystemContent(primarySystemContent);
@@ -1993,8 +2300,14 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         const buildConfigForSkillNames = (
           skillNames: string[] | undefined,
           disableWriteTools: boolean | undefined,
+          budgetStage: OutlineBudgetStage = outlineBudgetStage,
         ) => {
           const registry = new ToolRegistry();
+          const skillResolution = resolveAvailableSkillsByNames(
+            outlineWritingSkills,
+            skillNames ?? [],
+          );
+          for (const name of skillResolution.missingNames) missingSkillNames.add(name);
           const effectiveOutlineWritingSkills = prioritizeOutlineSkills(
             outlineWritingSkills,
             skillNames,
@@ -2007,6 +2320,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
               wikiPath: `${normalizePath(project.path)}/wiki`,
               getSkillConfig: () => skillConfig,
               getUserSkills: () => effectiveOutlineWritingSkills,
+              getSearchApiConfig: () => useWikiStore.getState().searchApiConfig,
               getChatConversations: () => {
                 const state = useChatStore.getState();
                 return state.conversations.map((conversation) => ({
@@ -2032,23 +2346,36 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                   ? OUTLINE_CHAT_WIZARD_DISABLED_TOOLS
                   : OUTLINE_CHAT_DISABLED_TOOLS,
                 contextDecision.disabledTools,
+                (skillNames?.length ?? 0) > 0 ? ["apply_skill"] : [],
               ),
               ...(contextHubResult
                 ? { readTextFile: contextHubResult.readFile }
                 : {}),
             },
           );
+          const requestBudget = budgetStage === outlineBudgetStage
+            ? outlineRequestBudget
+            : planOutlineRequestBudget({
+                maxContextSize: effectiveLlmConfig.maxContextSize,
+                stage: budgetStage,
+                maxOutputTokens: getEffectiveMaxOutputTokens(effectiveLlmConfig),
+                thinkingFloorTokens: thinkingMinMaxTokens(
+                  effectiveLlmConfig.reasoning ?? { mode: "auto" },
+                ),
+              });
           return {
             agentConfig: {
               ...agentConfig,
               requestOverrides: {
                 ...agentConfig.requestOverrides,
+                max_tokens: requestBudget.outputTokens,
                 userMemorySurface: "ai-outline" as const,
                 userMemoryProjectKey: normalizePath(project.path),
                 userMemorySessionKey: capturedConvId,
               },
             },
             registry,
+            selectedSkills: skillResolution.skills,
           };
         };
 
@@ -2059,57 +2386,122 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             disableWriteTools?: boolean;
             streamToUser?: boolean;
             statusText?: string;
+            budgetStage?: OutlineBudgetStage;
           } = {},
-        ): Promise<{ text: string; record: AgentRunRecord }> => {
-          const { agentConfig, registry } = buildConfigForSkillNames(
+        ): Promise<{ text: string; record: AgentRunRecord; error?: Error; reasoning_content: string }> => {
+          const { agentConfig, registry, selectedSkills } = buildConfigForSkillNames(
             optionsForRun.skillNames,
             optionsForRun.disableWriteTools,
+            optionsForRun.budgetStage,
           );
-          let runText = "";
-          let agentError: Error | null = null;
+          const selectedSkillsPrompt = buildSelectedSkillsPrompt(selectedSkills);
+          const runMessages = selectedSkillsPrompt
+            ? messages.map((message, index) => index === 0 && message.role === "system"
+              ? { ...message, content: appendSystemRules(message.content, selectedSkillsPrompt) }
+              : message)
+            : messages;
           if (optionsForRun.statusText) {
             if (isCurrentRun()) setStreamingContent(capturedConvId, optionsForRun.statusText);
           }
-          const record = await new AgentRunner().run(
+          return runOutlineAttemptWithReasoningRetry(
             agentConfig,
-            registry,
-            messages,
-            {
-              onText: (chunk) => {
-                runText += chunk;
-                if (optionsForRun.streamToUser) {
-                  result += chunk;
-                  if (isCurrentRun()) setStreamingContent(capturedConvId, result);
-                }
-              },
-              onToolCall: () => {},
-              onToolResult: () => {},
-              onToolError: () => {},
-              onToolEvent: (event) => {
-                if (!isCurrentRun()) return { started: true, sent: false };
-                if (!historyPlan.showToolProcess) {
-                  hiddenToolCalls = applyAgentToolEvent(hiddenToolCalls, event);
-                  return;
-                }
+            async (requestOverrides) => {
+              let runText = "";
+              let runReasoningContent = "";
+              const agentErrorBox: { current: Error | null } = { current: null };
+              const record = await new AgentRunner().run(
+                { ...agentConfig, requestOverrides },
+                registry,
+                runMessages,
+                {
+                  onText: (chunk) => {
+                    runText += chunk;
+                    if (optionsForRun.streamToUser) {
+                      result = runText;
+                      bestGeneratedText = result;
+                      if (isCurrentRun()) {
+                        updateOutlineAssistantMessage(convId, assistantId, (message) => ({
+                          ...message,
+                          content: result,
+                        }));
+                      }
+                    }
+                  },
+                  onReasoningToken: (chunk) => {
+                    runReasoningContent += chunk;
+                    accumulatedReasoningContent += chunk;
+                  },
+                  onToolCall: () => {},
+                  onToolResult: () => {},
+                  onToolError: () => {},
+                  onToolEvent: (event) => {
+                    if (!isCurrentRun()) return;
+                    if (!historyPlan.showToolProcess) {
+                      hiddenToolCalls = applyAgentToolEvent(hiddenToolCalls, event);
+                      return;
+                    }
+                    updateOutlineAssistantMessage(convId, assistantId, (message) => ({
+                      ...message,
+                      agentToolCalls: applyAgentToolEvent(
+                        message.agentToolCalls,
+                        event,
+                      ),
+                    }));
+                  },
+                  onDone: () => {},
+                  onRequestTrace: requestTraceCollector.record,
+                  onError: (error) => {
+                    agentErrorBox.current = error;
+                  },
+                },
+                controller.signal,
+              );
+              providerUsage = addLlmUsage(providerUsage, record.usage);
+              lastProviderUsage = record.lastRequestUsage ?? record.usage ?? lastProviderUsage;
+              if (record.providerRequestCountAvailable === false) {
+                providerRequestCountAvailable = false;
+              } else {
+                llmRequestCount += Math.max(1, record.roundsUsed || 1);
+              }
+              if (memoryDecision === undefined && record.userMemoryDecision !== undefined) {
+                memoryDecision = record.userMemoryDecision;
+              }
+              allToolCalls.push(...record.toolCalls);
+              const agentError = agentErrorBox.current;
+              const errMsg = agentError?.message ?? "";
+              const isLengthTruncated = errMsg.includes("输出被截断") || errMsg.includes("最大输出 token");
+              if (
+                agentError
+                && !isLengthTruncated
+                && !isReasoningOnlyResponseError(agentError)
+              ) {
+                throw agentError;
+              }
+              return {
+                text: runText || record.finalText,
+                record,
+                error: agentError ?? undefined,
+                reasoning_content: runReasoningContent,
+              };
+            },
+            (thoughtText) => {
+              if (controller.signal.aborted || !isCurrentRun()) throw new Error("aborted");
+              if (thoughtText.trim()) {
+                accumulatedReasoningContent = [accumulatedReasoningContent, thoughtText]
+                  .filter((item) => item.trim())
+                  .join("\n\n");
+              }
+              if (optionsForRun.streamToUser) {
+                result = "";
+                bestGeneratedText = "";
                 updateOutlineAssistantMessage(convId, assistantId, (message) => ({
                   ...message,
-                  agentToolCalls: applyAgentToolEvent(
-                    message.agentToolCalls,
-                    event,
-                  ),
+                  content: "",
                 }));
-              },
-              onDone: () => {},
-              onError: (error) => {
-                agentError = error;
-              },
+              }
+              setStreamingContent(capturedConvId, "模型仅返回思考过程，正在关闭 reasoning 重试...");
             },
-            controller.signal,
           );
-          providerUsage = addLlmUsage(providerUsage, record.usage);
-          allToolCalls.push(...record.toolCalls);
-          if (agentError) throw agentError;
-          return { text: runText || record.finalText, record };
         };
 
         const runSingleAgentFallback = async () => {
@@ -2119,12 +2511,129 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             disableWriteTools: options.disableWriteTools,
             streamToUser: true,
           });
-          return singleRun.text || "AI大纲未返回内容。";
+          let text = singleRun.text || "AI大纲未返回内容。";
+          if (singleRun.error) {
+            if (isOutlineOutputTruncated(singleRun.error)) deliverableTruncated = true;
+            const errorMsg = singleRun.error.message;
+            text = text + "\n\n---\n\n⚠️ **注意**：" + errorMsg + "\n\n您可以在新消息中输入\"继续\"来让模型补全剩余内容，或点击保存尝试保存已生成的内容。";
+          }
+          return text;
         };
 
         let finalText = "";
         let capturedSuccessfulResults: OutlineSubAgentResult[] = [];
-        if (options.enableMultiAgent) {
+
+        const currentIntentContext = intentContextsRef.current[capturedConvId];
+        const isCharacterMultiAgentTask =
+          options.intentPhase === "generation" &&
+          currentIntentContext?.title === "人物小传" &&
+          !enableMultiAgent &&
+          outlineMode !== "fast";
+
+        if (isCharacterMultiAgentTask) {
+          setStreamingContent(capturedConvId, "正在分析需要生成的角色清单...");
+          updateOutlineAssistantMessage(convId, assistantId, (message) => ({
+            ...message,
+            content: "# 人物小传生成中\n\n正在分析角色清单，请稍候...",
+          }));
+
+          const projectContext = [
+            targetConversation?.contextSummary?.text,
+            contextDecision.instruction,
+            historyPlan.instruction,
+          ].filter(Boolean).join("\n");
+
+          let characterPlans: CharacterAgentPlan[] = [];
+          try {
+            const plannerMessages: AgentMessage[] = [
+              { role: "system", content: buildOutlineRunSystemContent(buildCharacterPlannerSystemPrompt()) },
+              { role: "user", content: buildCharacterPlannerUserPrompt({ userPrompt: prompt, projectContext }) },
+            ];
+            const plannerRun = await runOutlineAgentOnce(plannerMessages, {
+              skillNames: [],
+              disableWriteTools: true,
+            });
+            const plannerResult = parseCharacterPlannerResult(plannerRun.text);
+            characterPlans = buildCharacterAgentPlans(plannerResult, prompt, projectContext);
+          } catch {
+            characterPlans = [];
+          }
+
+          if (characterPlans.length === 0) {
+            setStreamingContent(capturedConvId, "角色规划未识别到明确角色，按单 Agent 模式生成...");
+            finalText = await runSingleAgentFallback();
+          } else {
+            updateOutlineAssistantMessage(convId, assistantId, (message) => ({
+              ...message,
+              content: `# 人物小传生成中\n\n共识别到 ${characterPlans.length} 个角色，正在并行生成...`,
+            }));
+
+            const completedByIndex: (CharacterAgentResult | null)[] = new Array(characterPlans.length).fill(null);
+
+            const rebuildAccumulated = () => {
+              const parts: string[] = ["# 人物小传\n\n"];
+              let hasContent = false;
+              for (const r of completedByIndex) {
+                if (r) {
+                  if (hasContent) parts.push("\n\n---\n\n");
+                  parts.push(r.content);
+                  hasContent = true;
+                }
+              }
+              return parts.join("");
+            };
+
+            const multiAgentResult = await runCharacterMultiAgent({
+              plans: characterPlans,
+              maxConcurrency: 2,
+              runCharacterAgent: async (charPlan) => {
+                const charMessages: AgentMessage[] = [
+                  { role: "system", content: buildOutlineRunSystemContent(buildCharacterAgentSystemPrompt(charPlan)) },
+                  ...historyPlan.messages.slice(-2),
+                  { role: "user", content: charPlan.taskPrompt },
+                ];
+                const charRun = await runOutlineAgentOnce(charMessages, {
+                  skillNames: options.preferredSkillNames,
+                  disableWriteTools: true,
+                  streamToUser: false,
+                  budgetStage: "generation",
+                });
+                if (charRun.error && !isOutlineOutputTruncated(charRun.error)) {
+                  throw new Error(charRun.error.message);
+                }
+                if (isOutlineOutputTruncated(charRun.error)) deliverableTruncated = true;
+                return charRun.text;
+              },
+              onCharacterStart: (_charPlan) => {
+                if (!isCurrentRun()) return;
+              },
+              onCharacterComplete: (result) => {
+                if (!isCurrentRun()) return;
+                completedByIndex[result.plan.index] = result;
+                const newContent = rebuildAccumulated();
+                bestGeneratedText = newContent;
+                updateOutlineAssistantMessage(convId, assistantId, (message) => ({
+                  ...message,
+                  content: newContent,
+                }));
+              },
+              onCharacterError: (_charPlan, _error) => {
+                if (!isCurrentRun()) return;
+              },
+            });
+
+            if (multiAgentResult.characters.length === 0) {
+              finalText = await runSingleAgentFallback();
+            } else {
+              finalText = `# 人物小传\n\n${multiAgentResult.combinedMarkdown}`;
+            }
+
+            updateOutlineAssistantMessage(convId, assistantId, (message) => ({
+              ...message,
+              characterMultiAgentResults: multiAgentResult.characters,
+            }));
+          }
+        } else if (enableMultiAgent) {
           const maxConcurrency = 3;
           const fallbackSubAgentPlan = planOutlineSubAgents({
             preferredSkillNames: options.preferredSkillNames ?? [],
@@ -2161,6 +2670,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
               skillNames: [],
               disableWriteTools: true,
               statusText: "正在动态规划 Agent 任务…",
+              budgetStage: "analysis",
             });
             const dynamicPlan = parseDynamicOutlinePlan(
               plannerRun.text,
@@ -2225,12 +2735,13 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                   ),
                 },
               ];
-              let subRun: { text: string; record: AgentRunRecord };
+              let subRun: { text: string; record: AgentRunRecord; error?: Error };
               try {
                 subRun = await runOutlineAgentOnce(subAgentMessages, {
                   skillNames: subAgentPlan.skillNames,
                   disableWriteTools: true,
                   statusText: `多 Agent 并行生成中...\n正在运行：${subAgentPlan.name}`,
+                  budgetStage: "generation",
                 });
               } catch (error) {
                 if (!isCurrentRun()) throw new Error("aborted");
@@ -2243,6 +2754,17 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                 }));
                 throw error;
               }
+              if (subRun.error && !isOutlineOutputTruncated(subRun.error)) {
+                const message = subRun.error.message;
+                updateOutlineMultiAgentItem(convId, assistantId, subAgentPlan.id, (agent) => ({
+                  ...agent,
+                  status: "error",
+                  error: message,
+                  finishedAt: Date.now(),
+                }));
+                throw new Error(message);
+              }
+              if (isOutlineOutputTruncated(subRun.error)) deliverableTruncated = true;
               return subRun.text;
 
             },
@@ -2303,13 +2825,14 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                   ].join("\n"),
                 },
               ];
-              let mergeRun: { text: string; record: AgentRunRecord };
+              let mergeRun: { text: string; record: AgentRunRecord; error?: Error };
               try {
                 mergeRun = await runOutlineAgentOnce(mergeMessages, {
                   skillNames: options.preferredSkillNames,
                   disableWriteTools: true,
                   streamToUser: true,
                   statusText: "\u591a Agent \u5df2\u5b8c\u6210\uff0c\u6b63\u5728\u5408\u5e76\u5927\u7eb2\u7ed3\u679c...",
+                  budgetStage: "generation",
                 });
               } catch (error) {
                 if (isCurrentRun()) {
@@ -2327,16 +2850,21 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                 throw error;
               }
               if (!isCurrentRun()) throw new Error("aborted");
+              let mergeText = mergeRun.text || "AI大纲未返回内容。";
+              if (mergeRun.error) {
+                if (isOutlineOutputTruncated(mergeRun.error)) deliverableTruncated = true;
+                mergeText = mergeText + "\n\n---\n\n⚠️ **注意**：" + mergeRun.error.message + "\n\n您可以在新消息中输入\"继续\"来让模型补全剩余内容，或点击保存尝试保存已生成的内容。";
+              }
               updateOutlineMultiAgentRun(convId, assistantId, (run) => run ? ({
                 ...run,
                 status: "done",
                 merge: {
                   status: "done",
                   finishedAt: Date.now(),
-                  summary: "合并完成，已输出最终大纲草稿。",
+                  summary: mergeRun.error ? "合并完成，但内容可能被截断。" : "合并完成，已输出最终大纲草稿。",
                 },
               }) : run);
-              return mergeRun.text || "AI大纲未返回内容。";
+              return mergeText;
             },
           });
           if (!isCurrentRun()) return { started: true, sent: false };
@@ -2379,14 +2907,44 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
           finalText = await runSingleAgentFallback();
         }
 
-        if (!isCurrentRun()) return { started: true, sent: false };
-        if (contextHubResult && providerUsage) {
+        const filteredFinalText = filterOutlineGeneratedContent(finalText);
+        if (filteredFinalText.reasoningOnly) {
+          throw new Error(OUTLINE_REASONING_ONLY_ERROR_MESSAGE);
+        }
+        finalText = filteredFinalText.content;
+        if (finalText.trim()) bestGeneratedText = finalText;
+        if (!isCurrentRun()) {
+          // run 已被停止或替换：跳过后续处理，但已生成的内容仍要写入消息，
+          // 不能因为状态闸门而静默丢弃整段结果。
+          if (finalText.trim()) {
+            updateOutlineAssistantMessage(convId, assistantId, (message) => ({
+              ...message,
+              content: finalText,
+              reasoning_content: accumulatedReasoningContent,
+              isAgentRunning: false,
+            }));
+            void useOutlineChatStore.getState().saveToDisk();
+          }
+          return { started: true, sent: false };
+        }
+        if (contextHubResult && (providerUsage || requestTraceCollector.snapshot().requests.length > 0)) {
           try {
             const contextHubSnapshot = await persistContextHubProviderUsage(
               getContextHub(normalizePath(project.path)),
               assistantId,
               contextHubResult,
-              providerUsage,
+              lastProviderUsage ?? providerUsage,
+              {
+                memoryDecision: memoryDecision ?? null,
+                requestDiagnostics: buildLlmRequestDiagnostics(
+                  providerUsage,
+                  Math.max(1, llmRequestCount || 1),
+                  {
+                    ...requestTraceCollector.snapshot(),
+                    requestCountAvailable: providerRequestCountAvailable,
+                  },
+                ),
+              },
             );
             if (contextHubSnapshot && isCurrentRun()) {
               updateOutlineAssistantMessage(convId, assistantId, (message) => ({
@@ -2398,22 +2956,43 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             console.warn("AI 大纲供应商缓存用量快照保存失败，继续保留本地缓存统计：", error);
           }
         }
+        {
+          const userMessage = agentMessages.find((message) => message.role === "user");
+          persistOutlineConversationContextUsage({
+            conversationId: convId,
+            windowTokens: getEffectiveMaxContextSize(effectiveLlmConfig),
+            systemPrompt: contextHubResult ? baseSystemPrompt : systemPrompt,
+            contextHubResult,
+            historyMessages: historyPlan.messages.map((message) => ({
+              content: messageContentToText(message.content),
+            })),
+            currentInput: userMessage ? messageContentToText(userMessage.content) : prompt,
+            usage: lastProviderUsage ?? providerUsage,
+          });
+        }
 
         const finalSources = Array.from(
           new Set([
             ...contextSources,
             ...outlineSources,
             ...outlineToolCallsToSources(allToolCalls),
+            ...[...missingSkillNames].map((name) => `Skill 缺失（未强制启用）: ${name}`),
           ]),
         );
-        const rawFinalContent = finalText || result || "AI大纲未返回内容。";
+        const filteredRawFinalContent = filterOutlineGeneratedContent(finalText || result);
+        if (filteredRawFinalContent.reasoningOnly) {
+          throw new Error(OUTLINE_REASONING_ONLY_ERROR_MESSAGE);
+        }
+        const rawFinalContent = filteredRawFinalContent.content || "AI大纲未返回内容。";
+        const rawIntentProtocol = parseIntentClarityProtocol(rawFinalContent);
         const nextStepExtraction = extractNextStep(rawFinalContent, {
           allowFallback: options.intentPhase === "generation",
           completedModule: intentContextsRef.current[capturedConvId]?.title || "当前模块",
         });
         const cleanFinalContent = nextStepExtraction.cleanText || "AI大纲未返回内容。";
-        const structuredMarkdownEnabled = options.intentPhase === "generation"
-          || options.novelGenerationRequest !== undefined;
+        const structuredMarkdownEnabled = (
+          options.intentPhase === "generation" && rawIntentProtocol.kind === "none"
+        ) || options.novelGenerationRequest !== undefined;
         const finalContent = await finalizeStructuredMarkdownMessage(
           cleanFinalContent,
           {
@@ -2425,38 +3004,78 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
               maxTokens,
             }),
             onFailure: () => {
-              if (!isCurrentRun()) return { started: true, sent: false };
+              if (!isCurrentRun()) return;
               toast.info("Markdown 格式自动修复未完全通过，已保留内容最完整的版本。", {
                 dedupeKey: "outline-markdown-quality-incomplete",
               });
             },
           },
         );
-        if (!isCurrentRun()) return { started: true, sent: false };
+        if (finalContent.trim()) bestGeneratedText = finalContent;
+        const intentProtocol = rawIntentProtocol.kind !== "none"
+          ? rawIntentProtocol
+          : parseIntentClarityProtocol(finalContent);
+        const intentProtocolError = options.intentPhase === "intent_analysis"
+          ? intentProtocol.kind === "invalid"
+            ? `意图分析格式无效，尚未开始生成：${intentProtocol.error}`
+            : intentProtocol.kind === "none"
+              ? "意图分析格式无效，尚未开始生成：模型未返回 intent_clarity 协议块"
+              : undefined
+          : options.intentPhase === "generation" && intentProtocol.kind !== "none"
+            ? "正文生成阶段返回了 intent_clarity，已阻止重复意图分析和自动循环。"
+            : undefined;
+        // 内容已直接写入消息，这里只需清掉运行状态提示
+        if (isCurrentRun()) clearStreamingContent(capturedConvId);
         const visibleToolCalls = allToolCalls.length ? allToolCalls : [];
         const shouldShowToolProcess =
           historyPlan.showToolProcess ||
-          visibleToolCalls.some((call) => call.status === "approval_required");
+          visibleToolCalls.some((call) => call.status === "approval_required" || call.status === "error");
+        // 最终内容提交不受 run 状态闸门限制：即使运行状态已被切换/停止，
+        // 已生成的结果也必须写入消息，只有后续 UI 副作用才需要闸门。
+        // 标准工作流必须把工具过程留在对话里，不能在收尾时清成空数组。
         updateOutlineAssistantMessage(convId, assistantId, (message) => ({
           ...message,
           content: finalContent,
+          reasoning_content: accumulatedReasoningContent,
           sources: finalSources,
           showThinkingProcess: historyPlan.showThinkingProcess,
           agentToolCalls: shouldShowToolProcess
             ? settleRunningAgentToolCalls(
-                allToolCalls.length ? allToolCalls : message.agentToolCalls,
+                allToolCalls.length
+                  ? allToolCalls
+                  : (message.agentToolCalls?.length ? message.agentToolCalls : hiddenToolCalls),
               )
             : [],
           isAgentRunning: false,
-          nextStepRecommendation: nextStepExtraction.recommendation,
+          nextStepRecommendation: intentProtocolError ? null : nextStepExtraction.recommendation,
+          intentProtocolError,
         }));
+        if (!isCurrentRun()) {
+          void useOutlineChatStore.getState().saveToDisk();
+          return { started: true, sent: false };
+        }
 
         // 解析意图清晰度结果
-        const intentResult = parseIntentClarity(finalContent);
+        const intentResult = intentProtocol.kind === "valid" && !intentProtocolError
+          ? intentProtocol.result
+          : null;
         if (intentResult) {
-          const intentContext = intentContextsRef.current[capturedConvId] ?? { title: "", hint: "" };
+          const existingContext = intentContextsRef.current[capturedConvId] ?? { title: "", hint: "" };
+          const matchedConfig = !existingContext.title
+            ? OUTLINE_SECTION_GENERATION_CONFIGS.find((c) => c.title === intentResult.module)
+            : null;
+          const updatedContext = matchedConfig
+            ? {
+                title: matchedConfig.title,
+                hint: matchedConfig.requestHint,
+                outputMode: matchedConfig.outputMode,
+                skillNames: getOutlineSkillNames(matchedConfig.title),
+              }
+            : existingContext.title
+              ? existingContext
+              : { ...existingContext, title: intentResult.module };
           intentContextsRef.current = setOutlineSessionValue(intentContextsRef.current, capturedConvId, {
-            ...intentContext,
+            ...updatedContext,
             result: intentResult,
           });
           updateOutlineAssistantMessage(convId, assistantId, (message) => ({
@@ -2471,11 +3090,6 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             if (canTransitionOutlineWorkflow(capturedStage, "sufficiency_check")) {
               setCapturedWorkflowStage("sufficiency_check");
             }
-            addMessage(convId, {
-              id: crypto.randomUUID(),
-              role: "user",
-              content: `✓ 意图明确（${intentResult.module}${intentResult.detectedScope ? `：${intentResult.detectedScope}` : ""}），开始生成...`,
-            });
             const scope = intentResult.detectedScope;
             const capturedIntentContext = intentContextsRef.current[capturedConvId] ?? { title: "", hint: "" };
             followUpGenerationPrompt = buildGenerationPrompt(
@@ -2483,7 +3097,9 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
               capturedIntentContext.hint,
               scope,
               capturedIntentContext.outputMode,
+              capturedIntentContext.originalRequest,
             );
+            followUpReferences = capturedIntentContext.references ?? tokens;
           } else if (intentResult.clarity === "needs_input") {
             const capturedStage = outlineWorkflowStages[capturedConvId] ?? "idle";
             if (canTransitionOutlineWorkflow(capturedStage, "waiting_user_input")) {
@@ -2499,7 +3115,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
               { role: "user", content: prompt },
               { role: "assistant", content: finalContent },
             ],
-            dependencies: contextHubResult?.dependencies ?? {},
+            dependencyFingerprint: contextHubResult?.dependencyStamp.fingerprint ?? "",
           }),
         };
         if (!isCurrentRun()) return { started: true, sent: false };
@@ -2513,12 +3129,14 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             sessionKey: capturedConvId,
           });
         }
-        await handleAutoSaveOutlineRequests(capturedConvId, finalContent, isCurrentRun);
+        if (intentProtocol.kind === "none" && !intentProtocolError && !deliverableTruncated) {
+          await handleAutoSaveOutlineRequests(capturedConvId, finalContent, isCurrentRun);
+        }
         if (!isCurrentRun()) return { started: true, sent: false };
         const firstUser = useOutlineChatStore
           .getState()
           .conversations.find((conversation) => conversation.id === convId)
-          ?.messages.find((message) => message.role === "user");
+          ?.messages.find((message) => message.role === "user" && !isInternalOutlineMessage(message));
         if (firstUser) {
           useOutlineChatStore.setState((state) => ({
             conversations: state.conversations.map((conversation) =>
@@ -2534,7 +3152,6 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
           }));
         }
         void useOutlineChatStore.getState().saveToDisk();
-        if (isCurrentRun()) clearStreamingContent(capturedConvId);
         setCapturedWorkflowStage("idle");
         finishConversationRun(
           capturedConvId,
@@ -2542,11 +3159,13 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
           runId,
         );
         if (followUpGenerationPrompt) {
-          void handleSend(followUpGenerationPrompt, [], {
+          void handleSend(followUpGenerationPrompt, followUpReferences, {
             conversationId: capturedConvId,
             clearDraft: false,
             intentPhase: "generation",
             systemGenerated: true,
+            userMessageVisibility: "internal",
+            preferredSkillNames: intentContextsRef.current[capturedConvId]?.skillNames,
             forceRefresh: true,
           });
         }
@@ -2554,50 +3173,47 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : String(err);
         const aborted = controller.signal.aborted || errorMsg.toLowerCase().includes("aborted");
-        if (aborted || !isCurrentRun()) return { started: true, sent: false };
-        const partial = useOutlineChatStore.getState().getStreamingContent(capturedConvId);
-        if (partial) {
-          updateOutlineAssistantMessage(convId, assistantId, (message) => ({
-            ...message,
-            content: partial,
-            agentToolCalls: historyPlan.showToolProcessOnError
-              ? settleRunningAgentToolCalls(
-                  message.agentToolCalls?.length ? message.agentToolCalls : hiddenToolCalls,
-                  "error",
-                  Date.now(),
-                   errorMsg,
-                )
-              : [],
-            isAgentRunning: false,
-          }));
-        } else {
-          if (errorMsg && !aborted) {
-            updateOutlineAssistantMessage(convId, assistantId, (message) => ({
-              ...message,
-              content: `生成失败：${errorMsg}`,
-              agentToolCalls: historyPlan.showToolProcessOnError
-                ? settleRunningAgentToolCalls(
-                    message.agentToolCalls?.length ? message.agentToolCalls : hiddenToolCalls,
-                    "error",
-                    Date.now(),
-                    errorMsg,
-                  )
-                : [],
-              isAgentRunning: false,
-            }));
-          } else if (isCurrentRun()) {
-            removeOutlineMessage(capturedConvId, assistantId);
-          }
-        }
-        if (isCurrentRun()) clearStreamingContent(capturedConvId);
+        // streamingContents 只承载状态提示，不再存内容；可保留内容唯一来源
+        // 是 bestGeneratedText。无论中断原因如何，已生成的内容都必须落进
+        // 消息，绝不静默删除整条回复。
+        const filteredPartial = filterOutlineGeneratedContent(bestGeneratedText);
+        const partial = filteredPartial.content;
+        const reasoningOnlyFailure =
+          err instanceof Error && isReasoningOnlyResponseError(err) && Boolean(accumulatedReasoningContent.trim());
+        updateOutlineAssistantMessage(convId, assistantId, (message) => ({
+          ...message,
+          content: partial
+            ? aborted
+              ? `${partial}\n\n---\n\n⚠️ 生成已停止，以上为已生成的内容。`
+              : `${partial}\n\n---\n\n⚠️ 生成中断：${errorMsg || "未知错误"}`
+            : aborted
+              ? filterOutlineGeneratedContent(message.content).content || "已停止生成。"
+              : `生成失败：${errorMsg || "未知错误"}`,
+          reasoning_content: accumulatedReasoningContent,
+          // 模型只输出思考没输出正文时，强制展示思考过程，
+          // 让用户明白"看着生成完了却没有结果"的原因。
+          showThinkingProcess: reasoningOnlyFailure ? true : message.showThinkingProcess,
+          agentToolCalls: historyPlan.showToolProcessOnError
+            ? settleRunningAgentToolCalls(
+                message.agentToolCalls?.length ? message.agentToolCalls : hiddenToolCalls,
+                aborted ? "cancelled" : "error",
+                Date.now(),
+                aborted ? undefined : errorMsg,
+              )
+            : [],
+          isAgentRunning: false,
+        }));
         if (isCurrentRun()) {
+          clearStreamingContent(capturedConvId);
           setCapturedWorkflowStage("idle");
           failConversationRun(capturedConvId, errorMsg || "未知错误", runId);
-          toast.error(errorMsg || "未知错误", {
-            title: "大纲生成失败",
-            persistent: true,
-            dedupeKey: `outline-run:${capturedConvId}:${errorMsg}`,
-          });
+          if (!aborted) {
+            toast.error(errorMsg || "未知错误", {
+              title: "大纲生成失败",
+              persistent: true,
+              dedupeKey: `outline-run:${capturedConvId}:${errorMsg}`,
+            });
+          }
         }
         void useOutlineChatStore.getState().saveToDisk();
         return { started: true, sent: false };
@@ -2619,7 +3235,6 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
       forceRefreshNext,
       addMessage,
       setConversationContextSummary,
-      replaceLastAssistant,
       handleAutoSaveOutlineRequests,
       outlineWritingSkills,
       setStreamingContent,
@@ -2635,18 +3250,102 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
     (title: string, requestHint: string) => {
       const capturedConvId = activeConversationId ?? createConversation();
       const config = OUTLINE_SECTION_GENERATION_CONFIGS.find(c => c.title === title);
+      const fastMode = resolveOutlineWorkflowMode(useWikiStore.getState().outlineWorkflowMode) === "fast";
       intentContextsRef.current = setOutlineSessionValue(intentContextsRef.current, capturedConvId, {
         title,
         hint: requestHint,
         outputMode: config?.outputMode,
+        skillNames: fastMode ? [] : getOutlineSkillNames(title),
       });
+      if (fastMode) {
+        void handleSend(buildGenerationPrompt(title, requestHint, requestHint, config?.outputMode), [], {
+          conversationId: capturedConvId,
+          intentPhase: "generation",
+          systemGenerated: true,
+          userDisplayText: `生成${title}`,
+        });
+        return;
+      }
       if (canTransitionOutlineWorkflow(outlineWorkflowStages[capturedConvId] ?? "idle", "intent_analysis")) {
         setOutlineWorkflowStages((stages) => setOutlineSessionValue(stages, capturedConvId, "intent_analysis"));
       }
       const intentPrompt = buildIntentAnalysisPrompt(title, requestHint);
-      void handleSend(intentPrompt, [], { conversationId: capturedConvId, intentPhase: "intent_analysis", systemGenerated: true });
+      void handleSend(intentPrompt, [], {
+        conversationId: capturedConvId,
+        intentPhase: "intent_analysis",
+        systemGenerated: true,
+        forceRefresh: true,
+        userDisplayText: `生成${title}`,
+      });
     },
     [activeConversationId, createConversation, handleSend, outlineWorkflowStages],
+  );
+
+  const handleDirectSubmit = useCallback(
+    async (text: string, references: ReferenceToken[] = []) => {
+      if (resolveOutlineWorkflowMode(useWikiStore.getState().outlineWorkflowMode) === "fast") {
+        return handleSend(text, references);
+      }
+      const directRequest = classifyDirectOutlineGenerationRequest(text);
+      if (!directRequest) return handleSend(text, references);
+
+      const capturedConvId = activeConversationId ?? createConversation();
+      intentContextsRef.current = setOutlineSessionValue(intentContextsRef.current, capturedConvId, {
+        title: directRequest.module,
+        hint: text.trim(),
+        originalRequest: text.trim(),
+        references: [...references],
+        skillNames: getOutlineSkillNames(directRequest.module || text),
+      });
+      if (canTransitionOutlineWorkflow(outlineWorkflowStages[capturedConvId] ?? "idle", "intent_analysis")) {
+        setOutlineWorkflowStages((stages) => setOutlineSessionValue(stages, capturedConvId, "intent_analysis"));
+      }
+      return handleSend(text, references, {
+        conversationId: capturedConvId,
+        intentPhase: "intent_analysis",
+      });
+    },
+    [activeConversationId, createConversation, handleSend, outlineWorkflowStages],
+  );
+
+  const handleContinueIntentGeneration = useCallback(
+    async (messageId: string, result: IntentClarityResult) => {
+      if (!activeConversationId || !canStartConversationRun(activeConversationId)) return;
+      const conversation = useOutlineChatStore.getState().conversations
+        .find((item) => item.id === activeConversationId);
+      const messageIndex = conversation?.messages.findIndex((message) => message.id === messageId) ?? -1;
+      if (!conversation || messageIndex < 0) return;
+      const originalUserMessage = [...conversation.messages.slice(0, messageIndex)]
+        .reverse()
+        .find((message) => message.role === "user" && !isInternalOutlineMessage(message));
+      if (!originalUserMessage) return;
+
+      const directRequest = classifyDirectOutlineGenerationRequest(originalUserMessage.content);
+      const context = {
+        title: result.module || directRequest?.module || "大纲",
+        hint: originalUserMessage.content,
+        originalRequest: originalUserMessage.content,
+        references: originalUserMessage.attachedReferences ?? [],
+        skillNames: getOutlineSkillNames(result.module || directRequest?.module || originalUserMessage.content),
+        result,
+      };
+      intentContextsRef.current = setOutlineSessionValue(intentContextsRef.current, activeConversationId, context);
+      setOutlineWorkflowStages((stages) => setOutlineSessionValue(stages, activeConversationId, "sufficiency_check"));
+      await handleSend(
+        buildGenerationPrompt(context.title, context.hint, result.detectedScope, undefined, context.originalRequest),
+        context.references,
+        {
+          conversationId: activeConversationId,
+          clearDraft: false,
+          intentPhase: "generation",
+          systemGenerated: true,
+          userMessageVisibility: "internal",
+          preferredSkillNames: context.skillNames,
+          forceRefresh: true,
+        },
+      );
+    },
+    [activeConversationId, canStartConversationRun, handleSend],
   );
 
   const handleSendMessage = useCallback(
@@ -2672,9 +3371,26 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
           }
           const scope = options.scope || text;
           const intentContext = intentContextsRef.current[capturedConvId] ?? { title: "", hint: "" };
-          const generationPrompt = buildGenerationPrompt(intentContext.title, intentContext.hint, scope, intentContext.outputMode);
-          const references = outlineReferenceTokens;
-          const result = await handleSend(generationPrompt, references, { conversationId: capturedConvId, intentPhase: "generation", clearDraft: false, systemGenerated: true, forceRefresh: true });
+          const generationPrompt = buildGenerationPrompt(
+            intentContext.title,
+            intentContext.hint,
+            scope,
+            intentContext.outputMode,
+            intentContext.originalRequest,
+          );
+          const references = Array.from(new Map([
+            ...(intentContext.references ?? []),
+            ...outlineReferenceTokens,
+          ].map((reference) => [reference.id, reference])).values());
+          const result = await handleSend(generationPrompt, references, {
+            conversationId: capturedConvId,
+            intentPhase: "generation",
+            clearDraft: false,
+            systemGenerated: true,
+            userMessageVisibility: "internal",
+            preferredSkillNames: intentContext.skillNames ?? getOutlineSkillNames(intentContext.title || scope),
+            forceRefresh: true,
+          });
           if (result.sent) {
             if (shouldClearOutlineReferences({
               invocationConversationId: capturedConvId,
@@ -2735,6 +3451,12 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         toast.error("请先在设置中配置并选择一个可用的 AI 模型。");
         return;
       }
+      const resumeRequestBudget = planOutlineRequestBudget({
+        maxContextSize: effectiveLlmConfig.maxContextSize,
+        stage: "generation",
+        maxOutputTokens: getEffectiveMaxOutputTokens(effectiveLlmConfig),
+        thinkingFloorTokens: thinkingMinMaxTokens(effectiveLlmConfig.reasoning ?? { mode: "auto" }),
+      });
 
       const capturedConvId = activeConversationId;
       const runId = crypto.randomUUID();
@@ -2750,6 +3472,11 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
       try {
         let contextHubResult: ContextHubResult | null = null;
         let providerUsage: LlmUsage | undefined;
+        let lastProviderUsage: LlmUsage | undefined;
+        let memoryDecision: UserMemoryDecision | null | undefined;
+        let llmRequestCount = 0;
+        let providerRequestCountAvailable = true;
+        const requestTraceCollector = new LlmRequestTraceCollector();
         try {
           const contextHub = getContextHub(normalizePath(project.path));
           contextHubResult = await contextHub.prepare({
@@ -2763,7 +3490,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
               content: message.content,
             })),
             existingSummary: conv.contextSummary,
-            tokenBudget: novelConfig.contextTokenBudget,
+            tokenBudget: resumeRequestBudget.contextTokenBudget,
             maxContextSize: effectiveLlmConfig.maxContextSize,
           });
           if (contextHubResult) {
@@ -2784,8 +3511,9 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         }
         const skillConfig = await loadDeAiSkillConfig(project.path).catch((): DeAiSkillConfig | null => null);
         const soulDoc = await readSoulDoc(project.path).catch(() => "");
-        const baseSystemPrompt = buildOutlineAgentSystemPrompt({ projectName: project.name });
-        const legacySystemPrompt = buildOutlineAgentSystemPrompt({ projectName: project.name, soulDoc });
+        const resumeOutlineMode = resolveOutlineWorkflowMode(useWikiStore.getState().outlineWorkflowMode);
+        const baseSystemPrompt = buildOutlineAgentSystemPrompt({ projectName: project.name, mode: resumeOutlineMode });
+        const legacySystemPrompt = buildOutlineAgentSystemPrompt({ projectName: project.name, soulDoc, mode: resumeOutlineMode });
         const buildResumeSystemContent = (extraRules: string): AgentMessage["content"] => (
           contextHubResult
             ? buildContextHubSystemContent(baseSystemPrompt, contextHubResult, [extraRules])
@@ -2813,6 +3541,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             wikiPath: `${normalizePath(project.path)}/wiki`,
             getSkillConfig: () => skillConfig,
             getUserSkills: () => outlineWritingSkills,
+            getSearchApiConfig: () => useWikiStore.getState().searchApiConfig,
             getChatConversations: () => {
               const state = useChatStore.getState();
               return state.conversations.map((conversation) => ({
@@ -2835,6 +3564,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
               ...c,
               requestOverrides: {
                 ...c.requestOverrides,
+                max_tokens: resumeRequestBudget.outputTokens,
                 userMemorySurface: "ai-outline" as const,
                 userMemoryProjectKey: normalizePath(project.path),
                 userMemorySessionKey: capturedConvId,
@@ -2843,7 +3573,6 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             registry: r,
           };
         };
-
         // 更新状态为续传运行中
         updateOutlineMultiAgentRun(capturedConvId, messageId, (run) => run ? ({
           ...run,
@@ -2881,10 +3610,20 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
               onToolError: () => {},
               onToolEvent: () => {},
               onDone: () => {},
+              onRequestTrace: requestTraceCollector.record,
               onError: (error) => { agentError = error; },
             }, controller.signal);
             providerUsage = addLlmUsage(providerUsage, record.usage);
-            if (agentError) throw agentError;
+            lastProviderUsage = record.lastRequestUsage ?? record.usage ?? lastProviderUsage;
+            if (record.providerRequestCountAvailable === false) {
+              providerRequestCountAvailable = false;
+            } else {
+              llmRequestCount += Math.max(1, record.roundsUsed || 1);
+            }
+            if (memoryDecision === undefined && record.userMemoryDecision !== undefined) {
+              memoryDecision = record.userMemoryDecision;
+            }
+            if (agentError && !isOutlineOutputTruncated(agentError)) throw agentError;
             return runText;
           },
           mergeResults: async (subAgentResults) => {
@@ -2903,17 +3642,36 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             ], {
               onText: (chunk) => {
                 mergeText += chunk;
-                if (isCurrentRun()) setStreamingContent(capturedConvId, mergeText);
+                if (isCurrentRun()) {
+                  updateOutlineAssistantMessage(capturedConvId, messageId, (message) => ({
+                    ...message,
+                    content: mergeText,
+                  }));
+                }
               },
               onToolCall: () => {},
               onToolResult: () => {},
               onToolError: () => {},
               onToolEvent: () => {},
               onDone: () => {},
+              onRequestTrace: requestTraceCollector.record,
               onError: (error) => { mergeError = error; },
             }, controller.signal);
             providerUsage = addLlmUsage(providerUsage, record.usage);
-            if (mergeError) throw mergeError;
+            lastProviderUsage = record.lastRequestUsage ?? record.usage ?? lastProviderUsage;
+            if (record.providerRequestCountAvailable === false) {
+              providerRequestCountAvailable = false;
+            } else {
+              llmRequestCount += Math.max(1, record.roundsUsed || 1);
+            }
+            if (memoryDecision === undefined && record.userMemoryDecision !== undefined) {
+              memoryDecision = record.userMemoryDecision;
+            }
+            if (mergeError && !isOutlineOutputTruncated(mergeError)) throw mergeError;
+            if (mergeError) {
+              const truncatedError = mergeError as Error;
+              mergeText = `${mergeText}\n\n---\n\n⚠️ **注意**：${truncatedError.message}\n\n您可以在新消息中输入"继续"来让模型补全剩余内容，或点击保存尝试保存已生成的内容。`;
+            }
             return mergeText || "AI大纲未返回内容。";
           },
           onStatusChange: (event) => {
@@ -2931,13 +3689,24 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
 
         if (!isCurrentRun()) return;
 
-        if (contextHubResult && providerUsage) {
+        if (contextHubResult && (providerUsage || requestTraceCollector.snapshot().requests.length > 0)) {
           try {
             const contextHubSnapshot = await persistContextHubProviderUsage(
               getContextHub(normalizePath(project.path)),
               `${messageId}:${runId}`,
               contextHubResult,
-              providerUsage,
+              lastProviderUsage ?? providerUsage,
+              {
+                memoryDecision: memoryDecision ?? null,
+                requestDiagnostics: buildLlmRequestDiagnostics(
+                  providerUsage,
+                  Math.max(1, llmRequestCount || 1),
+                  {
+                    ...requestTraceCollector.snapshot(),
+                    requestCountAvailable: providerRequestCountAvailable,
+                  },
+                ),
+              },
             );
             if (contextHubSnapshot && isCurrentRun()) {
               updateOutlineAssistantMessage(capturedConvId, messageId, (message) => ({
@@ -2949,6 +3718,13 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             console.warn("AI 大纲续传供应商缓存用量快照保存失败，继续保留本地缓存统计：", error);
           }
         }
+        persistOutlineConversationContextUsage({
+          conversationId: capturedConvId,
+          windowTokens: getEffectiveMaxContextSize(effectiveLlmConfig),
+          systemPrompt: contextHubResult ? baseSystemPrompt : systemPrompt,
+          contextHubResult,
+          usage: lastProviderUsage ?? providerUsage,
+        });
 
         // 更新最终状态
         updateOutlineMultiAgentRun(capturedConvId, messageId, (run) => {
@@ -2996,7 +3772,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         if (completedConversation) {
           setConversationContextSummary(capturedConvId, buildSessionContextSummary({
             messages: completedConversation.messages,
-            dependencies: contextHubResult?.dependencies ?? {},
+            dependencyFingerprint: contextHubResult?.dependencyStamp.fingerprint ?? "",
           }));
           void useOutlineChatStore.getState().saveToDisk();
         }
@@ -3024,11 +3800,15 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
 
   const handleSubmitOutlineWizard = useCallback(
     (request: OutlineWizardRequest) => {
-      const modelContent = buildOutlineWizardMultiAgentPrompt(request);
+      const fastMode = resolveOutlineWorkflowMode(useWikiStore.getState().outlineWorkflowMode) === "fast";
+      const modelContent = fastMode
+        ? buildOutlineWizardPrompt(request, { mode: "fast" })
+        : buildOutlineWizardMultiAgentPrompt(request);
       void handleSend(modelContent, outlineReferenceTokensRef.current, {
         disableWriteTools: true,
-        preferredSkillNames: getOutlineWizardSkillNames(request),
-        enableMultiAgent: true,
+        preferredSkillNames: fastMode ? [] : getOutlineWizardSkillNames(request),
+        enableMultiAgent: !fastMode,
+        intentPhase: "generation",
         novelGenerationRequest: createNovelGenerationRequestPackage(request, modelContent),
         systemGenerated: true,
       });
@@ -3041,28 +3821,13 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
     const runningState = useOutlineChatStore.getState().runStates[activeConversationId];
     if (runningState?.status !== "running" || !runningState.runId) return;
     outlineConversationRunRegistry.abort(activeConversationId);
-    const partial = useOutlineChatStore.getState().getStreamingContent(activeConversationId);
-    const conversation = useOutlineChatStore.getState().conversations
-      .find((item) => item.id === activeConversationId);
-    const lastMessage = conversation?.messages[conversation.messages.length - 1];
-    if (partial) {
-      if (lastMessage?.role === "assistant") {
-        updateOutlineAssistantMessage(activeConversationId, lastMessage.id, (message) => ({
-          ...message,
-          content: partial,
-          isAgentRunning: false,
-        }));
-      }
-    } else {
-      if (lastMessage?.role === "assistant" && lastMessage.isAgentRunning) {
-        removeOutlineMessage(activeConversationId, lastMessage.id);
-      }
-    }
+    // 内容只存在于消息里（onText 直接写消息），streamingContents 仅承载
+    // 状态提示文本。这里只需中止运行并清理状态；已生成内容由 handleSend /
+    // handleRegenerate 的 catch 分支在 abort 传播后统一收尾落盘。
     clearStreamingContent(activeConversationId);
     stopConversationRun(activeConversationId, runningState.runId);
   }, [
     activeConversationId,
-    replaceLastAssistant,
     clearStreamingContent,
     stopConversationRun,
   ]);
@@ -3109,6 +3874,48 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         .conversations.find((c) => c.id === activeConversationId);
       if (!conv) return;
       const capturedConvId = activeConversationId;
+      const targetAssistantMessage = conv.messages[msgIndex];
+      let precedingUserIndex = msgIndex - 1;
+      while (precedingUserIndex >= 0 && conv.messages[precedingUserIndex]?.role !== "user") {
+        precedingUserIndex -= 1;
+      }
+      const precedingUserMessage = precedingUserIndex >= 0 ? conv.messages[precedingUserIndex] : undefined;
+      const historicalIntent = targetAssistantMessage?.role === "assistant"
+        ? parseIntentClarityProtocol(targetAssistantMessage.content)
+        : { kind: "none" as const };
+      const regenerateAsIntentAnalysis = targetAssistantMessage?.intentPhase === "intent_analysis"
+        || (targetAssistantMessage?.intentPhase == null
+          && historicalIntent.kind !== "none"
+          && Boolean(precedingUserMessage && classifyDirectOutlineGenerationRequest(precedingUserMessage.content)));
+      if (
+        regenerateAsIntentAnalysis
+        && precedingUserMessage
+        && resolveOutlineWorkflowMode(useWikiStore.getState().outlineWorkflowMode) !== "fast"
+      ) {
+        const precedingUserContent = getOutlineMessageModelContent(precedingUserMessage);
+        const directRequest = classifyDirectOutlineGenerationRequest(precedingUserContent);
+        intentContextsRef.current = setOutlineSessionValue(intentContextsRef.current, capturedConvId, {
+          title: directRequest?.module || (historicalIntent.kind === "valid" ? historicalIntent.result.module : "大纲"),
+          hint: precedingUserContent,
+          originalRequest: precedingUserContent,
+          references: precedingUserMessage.attachedReferences ?? [],
+          skillNames: getOutlineSkillNames(directRequest?.module || precedingUserContent),
+        });
+        useOutlineChatStore.setState((state) => ({
+          conversations: state.conversations.map((conversation) => conversation.id === capturedConvId
+            ? { ...conversation, messages: conversation.messages.slice(0, precedingUserIndex) }
+            : conversation),
+        }));
+        setOutlineWorkflowStages((stages) => setOutlineSessionValue(stages, capturedConvId, "intent_analysis"));
+        await handleSend(precedingUserContent, precedingUserMessage.attachedReferences ?? [], {
+          conversationId: capturedConvId,
+          clearDraft: false,
+          intentPhase: "intent_analysis",
+          forceRefresh: true,
+        });
+        return;
+      }
+      const regenerationIntentPhase = targetAssistantMessage?.intentPhase;
       const runId = crypto.randomUUID();
       if (!startConversationRun(capturedConvId, runId)) return;
       const controller = new AbortController();
@@ -3129,16 +3936,26 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         ),
       }));
 
-      setStreamingContent(capturedConvId, "");
+      clearStreamingContent(capturedConvId);
       userScrolledUpRef.current = false;
+      const assistantId = crypto.randomUUID();
+      let assistantAdded = false;
+      let accumulatedReasoningContent = "";
 
       try {
         const regenerationInput = buildOutlineRegenerationInput(targetMessages);
         const lastUserRequest = regenerationInput.request;
         const historyMessages = regenerationInput.history satisfies AgentMessage[];
-        const assistantId = crypto.randomUUID();
         let contextHubSnapshot: ContextHubSnapshotRef | undefined;
         let contextHubResult: ContextHubResult | null = null;
+        const regenerationRequestBudget = planOutlineRequestBudget({
+          maxContextSize: effectiveLlmConfig.maxContextSize,
+          stage: "generation",
+          maxOutputTokens: getEffectiveMaxOutputTokens(effectiveLlmConfig),
+          thinkingFloorTokens: thinkingMinMaxTokens(
+            effectiveLlmConfig.reasoning ?? { mode: "auto" },
+          ),
+        });
         try {
           const contextHub = getContextHub(normalizePath(project.path));
           contextHubResult = await contextHub.prepare({
@@ -3149,7 +3966,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             intent: "generate",
             messages: historyMessages,
             existingSummary: undefined,
-            tokenBudget: novelConfig.contextTokenBudget,
+            tokenBudget: regenerationRequestBudget.contextTokenBudget,
             maxContextSize: effectiveLlmConfig.maxContextSize,
           });
           if (contextHubResult && isCurrentRun()) {
@@ -3172,7 +3989,9 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
           agentToolCalls: [],
           isAgentRunning: true,
           contextHubSnapshot,
+          intentPhase: regenerationIntentPhase,
         });
+        assistantAdded = true;
 
         const skillConfig = await loadDeAiSkillConfig(project.path).catch(
           (): DeAiSkillConfig | null => null,
@@ -3181,14 +4000,26 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         const registry = new ToolRegistry();
         const baseSystemPrompt = buildOutlineAgentSystemPrompt({
           projectName: project.name,
+          mode: resolveOutlineWorkflowMode(useWikiStore.getState().outlineWorkflowMode),
         });
         const legacySystemPrompt = buildOutlineAgentSystemPrompt({
           projectName: project.name,
+          mode: resolveOutlineWorkflowMode(useWikiStore.getState().outlineWorkflowMode),
           soulDoc,
         });
-        const systemContent: AgentMessage["content"] = contextHubResult
-          ? buildContextHubSystemContent(baseSystemPrompt, contextHubResult)
-          : legacySystemPrompt;
+        const regenerationPhaseRules = buildIntentPhaseSystemRules(regenerationIntentPhase);
+        const regenerationContext = intentContextsRef.current[capturedConvId];
+        const regenerationSkillNames = regenerationContext?.skillNames
+          ?? getOutlineSkillNames(regenerationContext?.title || lastUserRequest);
+        const regenerationSkills = resolveAvailableSkillsByNames(
+          outlineWritingSkills,
+          regenerationSkillNames,
+        );
+        const regenerationSkillPrompt = buildSelectedSkillsPrompt(regenerationSkills.skills);
+        const baseSystemContent: AgentMessage["content"] = contextHubResult
+          ? buildContextHubSystemContent(baseSystemPrompt, contextHubResult, [regenerationPhaseRules])
+          : [legacySystemPrompt, regenerationPhaseRules].filter(Boolean).join("\n\n");
+        const systemContent = appendSystemRules(baseSystemContent, regenerationSkillPrompt);
         const systemPrompt = typeof systemContent === "string"
           ? systemContent
           : flattenContextHubSystemContent(systemContent);
@@ -3200,6 +4031,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             wikiPath: `${normalizePath(project.path)}/wiki`,
             getSkillConfig: () => skillConfig,
             getUserSkills: () => outlineWritingSkills,
+            getSearchApiConfig: () => useWikiStore.getState().searchApiConfig,
             getChatConversations: () => {
               const state = useChatStore.getState();
               return state.conversations.map((conversation) => ({
@@ -3220,7 +4052,10 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                 useOutlineChatStore.getState().conversations,
               ),
             llmConfig: effectiveLlmConfig,
-            disabledTools: OUTLINE_CHAT_DISABLED_TOOLS,
+            disabledTools: mergeDisabledTools(
+              OUTLINE_CHAT_DISABLED_TOOLS,
+              regenerationSkillNames.length > 0 ? ["apply_skill"] : [],
+            ),
             ...(contextHubResult
               ? { readTextFile: contextHubResult.readFile }
               : {}),
@@ -3228,70 +4063,136 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         );
         agentConfig.requestOverrides = {
           ...agentConfig.requestOverrides,
+          max_tokens: regenerationRequestBudget.outputTokens,
           userMemorySurface: "ai-outline",
           userMemoryProjectKey: normalizePath(project.path),
           userMemorySessionKey: capturedConvId,
         };
-        let agentError: Error | null = null;
-        const record = await new AgentRunner().run(
+        const regenerationMessages: AgentMessage[] = [
+          { role: "system", content: systemContent },
+          ...historyMessages,
+          { role: "user", content: lastUserRequest },
+        ];
+        const regenerationRecords: AgentRunRecord[] = [];
+        const regenerationRun = await runOutlineAttemptWithReasoningRetry(
           agentConfig,
-          registry,
-          [
-            { role: "system", content: systemContent },
-            ...historyMessages,
-            { role: "user", content: lastUserRequest },
-          ],
-          {
-            onText: (chunk) => {
-              result += chunk;
-              if (isCurrentRun()) setStreamingContent(capturedConvId, result);
-            },
-            onToolCall: () => {},
-            onToolResult: () => {},
-            onToolError: () => {},
-            onToolEvent: (event) => {
-              if (!isCurrentRun()) return;
-              updateOutlineAssistantMessage(
-                capturedConvId,
-                assistantId,
-                (message) => ({
-                  ...message,
-                  agentToolCalls: applyAgentToolEvent(
-                    message.agentToolCalls,
-                    event,
-                  ),
-                }),
-              );
-            },
-            onDone: () => {
-              if (!isCurrentRun()) return;
-              updateOutlineAssistantMessage(
-                capturedConvId,
-                assistantId,
-                (message) => ({
-                  ...message,
-                  agentToolCalls: settleRunningAgentToolCalls(
-                    message.agentToolCalls,
-                  ),
-                  isAgentRunning: false,
-                }),
-              );
-            },
-            onError: (error) => {
-              agentError = error;
-            },
+          async (requestOverrides) => {
+            let runText = "";
+            const agentErrorBox: { current: Error | null } = { current: null };
+            const attemptRecord = await new AgentRunner().run(
+              { ...agentConfig, requestOverrides },
+              registry,
+              regenerationMessages,
+              {
+                onText: (chunk) => {
+                  runText += chunk;
+                  result = runText;
+                  if (isCurrentRun()) {
+                    updateOutlineAssistantMessage(
+                      capturedConvId,
+                      assistantId,
+                      (message) => ({
+                        ...message,
+                        content: result,
+                      }),
+                    );
+                  }
+                },
+                onReasoningToken: (chunk) => {
+                  accumulatedReasoningContent += chunk;
+                },
+                onToolCall: () => {},
+                onToolResult: () => {},
+                onToolError: () => {},
+                onToolEvent: (event) => {
+                  if (!isCurrentRun()) return;
+                  updateOutlineAssistantMessage(
+                    capturedConvId,
+                    assistantId,
+                    (message) => ({
+                      ...message,
+                      agentToolCalls: applyAgentToolEvent(
+                        message.agentToolCalls,
+                        event,
+                      ),
+                    }),
+                  );
+                },
+                onDone: () => {},
+                onError: (error) => {
+                  agentErrorBox.current = error;
+                },
+              },
+              controller.signal,
+            );
+            regenerationRecords.push(attemptRecord);
+            const agentError = agentErrorBox.current;
+            if (agentError && !isReasoningOnlyResponseError(agentError)) throw agentError;
+            return {
+              text: runText || attemptRecord.finalText,
+              record: attemptRecord,
+              error: agentError ?? undefined,
+            };
           },
-          controller.signal,
+          (thoughtText) => {
+            if (controller.signal.aborted || !isCurrentRun()) throw new Error("aborted");
+            if (thoughtText.trim()) {
+              accumulatedReasoningContent = [accumulatedReasoningContent, thoughtText]
+                .filter((item) => item.trim())
+                .join("\n\n");
+            }
+            result = "";
+            updateOutlineAssistantMessage(capturedConvId, assistantId, (message) => ({
+              ...message,
+              content: "",
+              isAgentRunning: true,
+            }));
+            setStreamingContent(capturedConvId, "模型仅返回思考过程，正在关闭 reasoning 重试...");
+          },
         );
-        if (agentError) throw agentError;
+        if (regenerationRun.error) throw regenerationRun.error;
+        const record: AgentRunRecord = {
+          ...regenerationRun.record,
+          finalText: regenerationRun.text,
+          usage: regenerationRecords.reduce<LlmUsage | undefined>(
+            (usage, item) => addLlmUsage(usage, item.usage),
+            undefined,
+          ),
+          roundsUsed: regenerationRecords.reduce((total, item) => total + Math.max(1, item.roundsUsed || 1), 0),
+          toolCalls: regenerationRecords.flatMap((item) => item.toolCalls),
+          requestTraces: regenerationRecords.flatMap((item) => item.requestTraces ?? []),
+          omittedRequestTraceCount: regenerationRecords.reduce(
+            (total, item) => total + (item.omittedRequestTraceCount ?? 0),
+            0,
+          ),
+          providerRequestCountAvailable: regenerationRecords.every(
+            (item) => item.providerRequestCountAvailable !== false,
+          ),
+          userMemoryDecision: regenerationRecords.find(
+            (item) => item.userMemoryDecision !== undefined,
+          )?.userMemoryDecision,
+        };
         if (!isCurrentRun()) return;
-        if (contextHubResult && record.usage) {
+        if (contextHubResult && (record.usage || record.requestTraces?.length)) {
           try {
             const updatedSnapshot = await persistContextHubProviderUsage(
               getContextHub(normalizePath(project.path)),
               assistantId,
               contextHubResult,
-              record.usage,
+              record.lastRequestUsage ?? record.usage,
+              {
+                memoryDecision: record.userMemoryDecision,
+                requestDiagnostics: buildLlmRequestDiagnostics(
+                  record.usage,
+                  Math.max(1, record.roundsUsed || 1),
+                  {
+                    requests: record.requestTraces,
+                    omittedRequestCount: record.omittedRequestTraceCount,
+                    requestCountAvailable: record.providerRequestCountAvailable,
+                    usageScope: record.usageAggregationScope,
+                  },
+                ),
+              },
             );
             if (updatedSnapshot && isCurrentRun()) {
               updateOutlineAssistantMessage(capturedConvId, assistantId, (message) => ({
@@ -3303,17 +4204,37 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             console.warn("AI 大纲重新生成供应商缓存用量快照保存失败，继续保留本地缓存统计：", error);
           }
         }
+        persistOutlineConversationContextUsage({
+          conversationId: capturedConvId,
+          windowTokens: getEffectiveMaxContextSize(effectiveLlmConfig),
+          systemPrompt: contextHubResult ? baseSystemPrompt : systemPrompt,
+          contextHubResult,
+          historyMessages: historyMessages.map((message) => ({
+            content: messageContentToText(message.content),
+          })),
+          currentInput: lastUserRequest,
+          usage: record.lastRequestUsage ?? record.usage,
+        });
 
         const sources = [
           ...outlineToolCallsToSources(record.toolCalls),
+          ...regenerationSkills.missingNames.map((name) => `Skill 缺失（未强制启用）: ${name}`),
         ];
+        const filteredRegenerationContent = filterOutlineGeneratedContent(
+          regenerationRun.text || result || record.finalText,
+        );
+        if (filteredRegenerationContent.reasoningOnly) {
+          throw new Error(OUTLINE_REASONING_ONLY_ERROR_MESSAGE);
+        }
+        const rawRegenerationContent = filteredRegenerationContent.content || "AI大纲未返回内容。";
+        const rawRegenerationIntentProtocol = parseIntentClarityProtocol(rawRegenerationContent);
         const nextStepExtraction = extractNextStep(
-          result || record.finalText || "AI大纲未返回内容。",
+          rawRegenerationContent,
           { allowFallback: true, completedModule: "当前模块" },
         );
         const cleanFinalContent = nextStepExtraction.cleanText || "AI大纲未返回内容。";
         const finalContent = await finalizeStructuredMarkdownMessage(cleanFinalContent, {
-          enabled: regenerationInput.structuredGeneration,
+          enabled: regenerationInput.structuredGeneration && rawRegenerationIntentProtocol.kind === "none",
           repairWithAi: ({ content, maxTokens }) => repairMarkdownFormatWithAi({
             content,
             llmConfig: effectiveLlmConfig,
@@ -3325,16 +4246,28 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
           }),
         });
         if (!isCurrentRun()) return;
+        const regenerationIntentProtocol = rawRegenerationIntentProtocol.kind !== "none"
+          ? rawRegenerationIntentProtocol
+          : parseIntentClarityProtocol(finalContent);
+        const regenerationIntentProtocolError = regenerationIntentPhase === "generation"
+          && regenerationIntentProtocol.kind !== "none"
+          ? "正文生成阶段返回了 intent_clarity，已阻止重复意图分析和自动循环。"
+          : regenerationIntentPhase === "intent_analysis"
+            && regenerationIntentProtocol.kind !== "valid"
+            ? `意图分析格式无效，尚未开始生成：${regenerationIntentProtocol.kind === "invalid" ? regenerationIntentProtocol.error : "模型未返回 intent_clarity 协议块"}`
+            : undefined;
         updateOutlineAssistantMessage(
           capturedConvId,
           assistantId,
           (message) => ({
             ...message,
             content: finalContent,
+            reasoning_content: accumulatedReasoningContent,
             sources,
             agentToolCalls: settleRunningAgentToolCalls(record.toolCalls.length ? record.toolCalls : message.agentToolCalls),
             isAgentRunning: false,
-            nextStepRecommendation: nextStepExtraction.recommendation,
+            nextStepRecommendation: regenerationIntentProtocolError ? null : nextStepExtraction.recommendation,
+            intentProtocolError: regenerationIntentProtocolError,
           }),
         );
         setConversationContextSummary(capturedConvId, buildSessionContextSummary({
@@ -3343,12 +4276,14 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             { role: "user", content: lastUserRequest },
             { role: "assistant", content: finalContent },
           ],
-          dependencies: contextHubResult?.dependencies ?? {},
+          dependencyFingerprint: contextHubResult?.dependencyStamp.fingerprint ?? "",
         }));
         if (!isCurrentRun()) return;
-        await handleAutoSaveOutlineRequests(capturedConvId, finalContent, isCurrentRun);
+        if (regenerationIntentProtocol.kind === "none" && !regenerationIntentProtocolError) {
+          await handleAutoSaveOutlineRequests(capturedConvId, finalContent, isCurrentRun);
+        }
         if (!isCurrentRun()) return;
-        if (isCurrentRun()) clearStreamingContent(capturedConvId);
+        clearStreamingContent(capturedConvId);
         finishConversationRun(
           capturedConvId,
           useOutlineChatStore.getState().activeConversationId,
@@ -3358,18 +4293,39 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : String(err);
         const aborted = controller.signal.aborted || errorMsg.toLowerCase().includes("aborted");
-        if (aborted || !isCurrentRun()) return;
-        const partial = useOutlineChatStore.getState().getStreamingContent(capturedConvId);
-        if (partial) {
-          replaceLastAssistant(capturedConvId, partial);
-        } else {
-          if (errorMsg && !aborted) {
-            replaceLastAssistant(capturedConvId, `生成失败：${errorMsg}`);
-          }
+        // 内容唯一存在于消息里（onText 直接写入）。这里只负责收尾：
+        // 保留已生成内容、补错误/停止占位、结束消息运行态，绝不删除内容。
+        if (assistantAdded) {
+          updateOutlineAssistantMessage(capturedConvId, assistantId, (message) => ({
+            ...message,
+            content: filterOutlineGeneratedContent(message.content).content.trim()
+              ? aborted
+                ? `${filterOutlineGeneratedContent(message.content).content}\n\n---\n\n⚠️ 生成已停止，以上为已生成的内容。`
+                : `${filterOutlineGeneratedContent(message.content).content}\n\n---\n\n⚠️ 生成中断：${errorMsg || "未知错误"}`
+              : aborted
+                ? "已停止生成。"
+                : `生成失败：${errorMsg || "未知错误"}`,
+            reasoning_content: accumulatedReasoningContent,
+            agentToolCalls: settleRunningAgentToolCalls(
+              message.agentToolCalls,
+              aborted ? "cancelled" : "error",
+              Date.now(),
+              aborted ? undefined : errorMsg,
+            ),
+            isAgentRunning: false,
+          }));
+        } else if (!aborted && isCurrentRun()) {
+          addMessage(capturedConvId, {
+            id: assistantId,
+            role: "assistant",
+            content: `生成失败：${errorMsg || "未知错误"}`,
+          });
         }
-        if (isCurrentRun()) clearStreamingContent(capturedConvId);
-        if (isCurrentRun()) {
-          failConversationRun(capturedConvId, errorMsg || "未知错误", runId);
+        void useOutlineChatStore.getState().saveToDisk();
+        if (!isCurrentRun()) return;
+        clearStreamingContent(capturedConvId);
+        failConversationRun(capturedConvId, errorMsg || "未知错误", runId);
+        if (!aborted) {
           toast.error(errorMsg || "未知错误", {
             title: "大纲生成失败",
             persistent: true,
@@ -3390,10 +4346,9 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
       activeConv,
       activeConversationId,
       addMessage,
-      replaceLastAssistant,
+      handleSend,
       handleAutoSaveOutlineRequests,
       outlineWritingSkills,
-      setStreamingContent,
       clearStreamingContent,
       startConversationRun,
       finishConversationRun,
@@ -3422,28 +4377,62 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         toast.error("当前没有活跃的对话，无法保存大纲");
         return;
       }
-      const stripped = stripStructuredMarkers(content);
-      const bodyContent = extractBodyContent(stripped);
-      const cleanedContent = cleanNextStepArtifacts(bodyContent || stripped);
-      if (!cleanedContent.trim()) {
-        toast.error("内容为空，无法保存为大纲");
-        return;
-      }
       const capturedConvId = activeConversationId;
       setSaveStatus("");
       try {
-        const draft = prepareOutlineSaveDraft(cleanedContent, []);
-        const classification = classifyOutlineSaveTarget({
-          title: draft.title,
-          content: draft.content,
+        const filteredOutput = filterOutlineGeneratedContent(content);
+        if (filteredOutput.reasoningOnly || !filteredOutput.content) {
+          toast.error("内容仅包含模型思考过程，无法保存为大纲");
+          return;
+        }
+        const built = buildClassifiedOutlineSaveRequest({
+          content: filteredOutput.content,
+          sourceIntent: "手动保存 AI 大纲结果",
+          sourceHint: collectOutlineSaveSourceHint(capturedConvId),
         });
-        if (classification.fileType === "character") {
-          const extracted = extractCharacterSaveDrafts(draft.content);
+        if (!built) {
+          toast.error("内容为空，无法保存为大纲");
+          return;
+        }
+
+        const currentConv = useOutlineChatStore.getState().conversations.find((c) => c.id === capturedConvId);
+        const lastAssistantMsg = [...(currentConv?.messages ?? [])].reverse().find((m) => m.role === "assistant");
+        const characterResults = lastAssistantMsg?.characterMultiAgentResults;
+
+        if (built.classification.fileType === "character") {
+          if (characterResults && characterResults.length > 0) {
+            const characterDrafts: CharacterSaveDraft[] = characterResults.flatMap((r) => {
+              const filteredCharacter = filterOutlineGeneratedContent(r.content);
+              if (!filteredCharacter.content || filteredCharacter.reasoningOnly) return [];
+              return [{
+                id: `${r.plan.roleType}:${r.plan.characterName}`,
+                characterName: r.plan.characterName,
+                roleType: r.plan.roleType,
+                fileName: r.fileName,
+                content: filteredCharacter.content,
+                selected: true,
+                confidence: "high" as const,
+              }];
+            });
+            if (characterDrafts.length === 0) {
+              toast.error("人物小传仅包含模型思考过程，无法保存");
+              return;
+            }
+            presentOrQueueSaveBatch({
+              title: "请确认要保存的人物角色",
+              mode: "character",
+              requests: [],
+              characterDrafts,
+            });
+            return;
+          }
+
+          const extracted = extractCharacterSaveDrafts(built.draft.content);
           if (extracted.drafts.length === 0) {
             setSaveStatus(extracted.errors.join("；"));
             return;
           }
-          setSaveConfirmState({
+          presentOrQueueSaveBatch({
             title: "请确认要保存的人物角色",
             mode: "character",
             requests: [],
@@ -3452,51 +4441,11 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
           return;
         }
 
-        const body = draft.content.replace(/^#\s+.+(?:\r?\n){1,2}/, "").trim();
-        const mdContent = `# ${classification.fileName.replace(/\.md$/i, "")}\n\n${body}`;
-        if (classification.fileType === "chapter-outline") {
-          const quality = summarizeChapterOutlineQuality(mdContent);
-          if (!quality.valid) {
-            const qualityFeedback = buildOutlineGenerationQualityFeedback({
-              fileType: classification.fileType,
-              fileName: classification.fileName,
-              content: mdContent,
-            });
-            if (qualityFeedback) {
-              setQualityFeedbackStates((states) => setOutlineSessionValue(states, capturedConvId, qualityFeedback));
-              setQualityConfirmStates((states) => setOutlineSessionValue(states, capturedConvId, {
-                feedback: qualityFeedback,
-                requests: [{
-                  targetFolder: classification.targetFolder,
-                  fileName: classification.fileName,
-                  fileType: classification.fileType,
-                  writeMode: "create",
-                  referencedSkills: [],
-                  sourceIntent: "手动保存 AI 大纲结果",
-                  content: mdContent,
-                }],
-              }));
-            }
-            setSaveStatus(formatChapterOutlineQualityReport(quality, {
-              maxIssues: 4,
-              includeWarnings: true,
-            }));
-            return;
-          }
-        }
-        setSaveConfirmState({
+        presentOrQueueSaveBatch({
           title: "保存大纲文件",
           mode: "normal",
           characterDrafts: [],
-          requests: [{
-            targetFolder: classification.targetFolder,
-            fileName: classification.fileName,
-            fileType: classification.fileType,
-            writeMode: "create",
-            referencedSkills: [],
-            sourceIntent: "手动保存 AI 大纲结果",
-            content: mdContent,
-          }],
+          requests: [built.request],
         });
       } catch (err) {
         setSaveStatus(
@@ -3504,7 +4453,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
         );
       }
     },
-    [activeConversationId, project],
+    [activeConversationId, collectOutlineSaveSourceHint, presentOrQueueSaveBatch, project],
   );
 
   const handleConfirmToolSave = useCallback(
@@ -3563,55 +4512,6 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
     void useOutlineChatStore.getState().saveToDisk();
   }, []);
 
-  const handleRepairQualityFeedback = useCallback(() => {
-    if (!activeConversationId) return;
-    const capturedConvId = activeConversationId;
-    const repairPrompt = qualityFeedbackState?.repairPrompt;
-    if (!repairPrompt) return;
-    setQualityFeedbackStates((states) => setOutlineSessionValue(states, capturedConvId, null));
-    void handleSend(repairPrompt, [], { conversationId: capturedConvId, clearDraft: false, forceRefresh: true });
-  }, [activeConversationId, handleSend, qualityFeedbackState]);
-
-  const handleSaveAsIs = useCallback(async () => {
-    if (!project || !qualityConfirmState || !activeConversationId) return;
-    const capturedConvId = activeConversationId;
-    const { requests } = qualityConfirmState;
-    setQualityConfirmStates((states) => setOutlineSessionValue(states, capturedConvId, null));
-    setQualityFeedbackStates((states) => setOutlineSessionValue(states, capturedConvId, null));
-    if (requests.length === 0) return;
-    setSaveStatus("正在保存大纲...");
-    try {
-      const projectPath = normalizePath(project.path);
-      const saveResult = await saveOutlineSaveRequests({
-        outlineRoot: `${projectPath}/wiki/outlines`,
-        requests,
-        createDirectory,
-        fileExists,
-        readFile,
-        writeFile,
-      });
-      if (saveResult.saved.length > 0) {
-        await refreshProjectState(projectPath);
-        const names = saveResult.saved.map((item) => item.fileName).join("、");
-        setSaveStatus(`已保存 ${saveResult.saved.length} 个大纲文件：${names}`);
-      } else if (saveResult.errors.length > 0) {
-        setSaveStatus(`保存失败：${saveResult.errors.slice(0, 2).join("；")}`);
-      }
-    } catch (error) {
-      setSaveStatus(`保存失败：${error instanceof Error ? error.message : String(error)}`);
-    }
-  }, [activeConversationId, project, qualityConfirmState, createDirectory, fileExists, readFile, writeFile]);
-
-  const handleAutoFixFromModal = useCallback(() => {
-    if (!activeConversationId) return;
-    const capturedConvId = activeConversationId;
-    const repairPrompt = qualityConfirmState?.feedback.repairPrompt;
-    if (!repairPrompt) return;
-    pendingRepairMetaRef.current[capturedConvId] = qualityConfirmState.requests;
-    setQualityConfirmStates((states) => setOutlineSessionValue(states, capturedConvId, null));
-    setQualityFeedbackStates((states) => setOutlineSessionValue(states, capturedConvId, null));
-    void handleSend(repairPrompt, [], { conversationId: capturedConvId, clearDraft: false, forceRefresh: true });
-  }, [activeConversationId, handleSend, qualityConfirmState]);
 
   const requestDeleteConversation = useCallback((conversationId: string) => {
     if (runStates[conversationId]?.status === "running") {
@@ -3698,16 +4598,16 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                     key={conv.id}
                     onMouseEnter={() => setHoveredConversationId(conv.id)}
                     onMouseLeave={() => setHoveredConversationId(null)}
-                    className={`group flex shrink-0 items-center rounded-full border text-xs transition-colors ${
+                    className={`group flex min-w-[72px] items-center rounded-full border text-xs transition-colors ${
                       isActive
-                        ? "border-primary/40 bg-background text-foreground shadow-sm"
-                        : "border-border bg-background/70 text-muted-foreground hover:bg-accent hover:text-foreground"
+                        ? "shrink border-primary/40 bg-background text-foreground shadow-sm"
+                        : "shrink-0 border-border bg-background/70 text-muted-foreground hover:bg-accent hover:text-foreground"
                     }`}
                   >
                     <button
                       type="button"
                       onClick={() => setActiveConversation(conv.id)}
-                      className="flex items-center gap-2 rounded-full px-3 py-1.5"
+                      className="flex min-w-0 items-center gap-2 rounded-full px-3 py-1.5"
                       title={conv.title}
                     >
                       <ConversationRunStatusIcon state={runStates[conv.id]} />
@@ -3728,20 +4628,20 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                   </div>
                 );
               })}
+              {outlineWorkflowStage !== "idle" && outlineWorkflowStage !== "saved" ? (
+                <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                  {outlineWorkflowStage === "intent_analysis" ? "意图分析中" :
+                   outlineWorkflowStage === "waiting_user_input" ? "等待选择" :
+                   outlineWorkflowStage === "sufficiency_check" ? "生成中" :
+                   "处理中"}
+                </span>
+              ) : null}
             </div>
           ) : (
             <span className="shrink-0 truncate text-xs text-muted-foreground">
               暂无大纲对话
             </span>
           )}
-          {outlineWorkflowStage !== "idle" && outlineWorkflowStage !== "saved" ? (
-            <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
-              {outlineWorkflowStage === "intent_analysis" ? "意图分析中" :
-               outlineWorkflowStage === "waiting_user_input" ? "等待选择" :
-               outlineWorkflowStage === "sufficiency_check" ? "生成中" :
-               "处理中"}
-            </span>
-          ) : null}
         </div>
         <div className="relative shrink-0" ref={historyRef}>
           <button
@@ -3811,18 +4711,6 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             : null}
         </div>
         <div className="ml-auto flex shrink-0 items-center gap-1">
-          {qualityFeedbackState && qualityFeedbackState.status !== "pass" ? (
-            <button
-              type="button"
-              disabled={isStreaming}
-              onClick={handleRepairQualityFeedback}
-              aria-label="修订生成后质量检查发现的问题"
-              className="rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-800 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
-              title={qualityFeedbackState.summary}
-            >
-              修订质量问题
-            </button>
-          ) : null}
           <button
             onClick={onClose}
             className="rounded p-1 text-muted-foreground hover:bg-accent"
@@ -3844,7 +4732,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             会基于当前大纲和章节内容进行回答和创作。
           </p>
         ) : null}
-        {activeMessages.map((msg, i) => (
+        {activeMessages.map((msg, i) => isInternalOutlineMessage(msg) ? null : (
           <div
             key={msg.id}
             className={`flex w-full min-w-0 max-w-full ${msg.role === "user" ? "justify-end" : "justify-start"}`}
@@ -3861,7 +4749,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                   msg={msg}
                   index={i}
                   isStreaming={isStreaming}
-                  streamingContent={batchedStreamingContent}
+                  runStatusText={streamingContent}
                   activeMessagesLength={activeMessages.length}
                   copied={copied}
                   projectPath={project?.path ?? null}
@@ -3871,6 +4759,7 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
                   onConfirmToolSave={handleConfirmToolSave}
                   onRejectTool={handleRejectTool}
                   onSendMessage={handleSendMessage}
+                  onContinueIntentGeneration={handleContinueIntentGeneration}
                   onResumeMultiAgent={handleResumeMultiAgent}
                   resumeMultiAgentDisabled={isStreaming}
                   nextStepDisabled={submitDisabled}
@@ -3921,7 +4810,9 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
       <div className="shrink-0 border-t px-3 py-2">
         <div className="mb-2 flex items-center justify-between gap-2">
           <p className="text-xs text-muted-foreground">
-            通过固定选项生成大纲需求，再交给 AI 分析和追问
+            {isOutlineFastMode
+              ? "通过固定选项收集需求后，直接生成大纲正文"
+              : "通过固定选项生成大纲需求，再交给 AI 分析和追问"}
           </p>
           <button
             type="button"
@@ -3949,16 +4840,96 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             outlineReferenceTokensRef.current = tokens;
             setOutlineReferenceTokens(tokens);
           }}
-          onSubmit={handleSend}
+          onSubmit={handleDirectSubmit}
           onAtTrigger={() => setReferencePickerOpen(true)}
           insertTokensRef={insertReferenceTokensRef}
           leftFooterControls={
-            <TooltipProvider delay={200}>
-              <OutlineGenerationMenu
-                disabled={submitDisabled}
-                onGenerate={handleGenerateSection}
+            <>
+              <ContextUsageRing
+                usage={liveContextUsage}
+                onCreateConversation={() => createConversation()}
               />
-            </TooltipProvider>
+              <div className="relative">
+                <Button
+                  ref={workflowModeTriggerRef}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-haspopup="listbox"
+                  aria-expanded={workflowModeDropdownOpen}
+                  aria-label="AI 大纲执行模式"
+                  className="h-8 shrink-0 rounded-full border px-2.5 text-xs"
+                  onClick={() => setWorkflowModeDropdownOpen((open) => !open)}
+                >
+                  <span className="mr-1">
+                    {OUTLINE_WORKFLOW_MODE_OPTIONS.find((option) => option.mode === outlineWorkflowMode)?.label ?? "标准"}
+                  </span>
+                  <ChevronDown className={`h-3.5 w-3.5 opacity-50 transition-transform ${workflowModeDropdownOpen ? "rotate-180" : ""}`} />
+                </Button>
+                {workflowModeDropdownOpen && workflowModeDropdownStyle
+                  ? createPortal(
+                    <>
+                      <div
+                        className="fixed inset-0"
+                        style={{ zIndex: 9998 }}
+                        onClick={() => setWorkflowModeDropdownOpen(false)}
+                      />
+                      <div
+                        ref={workflowModeDropdownRef}
+                        role="listbox"
+                        className="fixed rounded-md border bg-popover p-1 shadow-md"
+                        style={{
+                          left: workflowModeDropdownStyle.left,
+                          top: workflowModeDropdownStyle.top,
+                          width: workflowModeDropdownStyle.width,
+                          transform: workflowModeDropdownStyle.transform,
+                          zIndex: 9999,
+                        }}
+                      >
+                        {OUTLINE_WORKFLOW_MODE_OPTIONS.map(({ mode, label, description, routeDescription }) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            role="option"
+                            aria-selected={outlineWorkflowMode === mode}
+                            className="flex w-full items-start gap-2 rounded-sm px-3 py-2 text-left hover:bg-accent"
+                            onClick={() => {
+                              setOutlineWorkflowMode(mode);
+                              void saveOutlineWorkflowMode(mode);
+                              setWorkflowModeDropdownOpen(false);
+                            }}
+                          >
+                            <Check
+                              className={`mt-0.5 h-4 w-4 shrink-0 ${
+                                outlineWorkflowMode === mode ? "opacity-100" : "opacity-0"
+                              }`}
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="flex items-center gap-2 text-sm font-medium">
+                                <span>{label}</span>
+                                <span className="rounded border px-1.5 py-0.5 text-[11px] font-normal text-muted-foreground">
+                                  {description}
+                                </span>
+                              </span>
+                              <span className="mt-1 block text-xs leading-5 text-muted-foreground">
+                                {routeDescription}
+                              </span>
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </>,
+                    document.body,
+                  )
+                  : null}
+              </div>
+              <TooltipProvider delay={200}>
+                <OutlineGenerationMenu
+                  disabled={submitDisabled}
+                  onGenerate={handleGenerateSection}
+                />
+              </TooltipProvider>
+            </>
           }
           rightControls={
             hasAvailableModels ? (
@@ -4017,52 +4988,9 @@ export function OutlineChatPanel({ onClose }: { onClose: () => void }) {
             mode={saveConfirmState.mode}
             requests={saveConfirmState.requests}
             characterDrafts={saveConfirmState.characterDrafts}
-            onClose={() => setSaveConfirmState(null)}
+            onClose={handleCloseSaveConfirm}
             onConfirm={executeConfirmedOutlineSave}
           />
-        ) : null}
-        {qualityConfirmState ? (
-          <Dialog open onOpenChange={(open) => {
-            if (!open && activeConversationId) {
-              setQualityConfirmStates((states) => setOutlineSessionValue(states, activeConversationId, null));
-            }
-          }}>
-            <DialogContent className="max-w-lg">
-              <DialogHeader>
-                <DialogTitle>大纲质量检查发现可修复项</DialogTitle>
-                <DialogDescription className="text-left">
-                  {qualityConfirmState.feedback.summary}
-                </DialogDescription>
-              </DialogHeader>
-              <div className="max-h-48 overflow-y-auto space-y-1 py-2">
-                {qualityConfirmState.feedback.issues.slice(0, 10).map((issue, index) => (
-                  <div key={index} className="flex items-start gap-2 text-sm">
-                    <span className="mt-0.5 shrink-0 text-amber-600">·</span>
-                    <span className="text-muted-foreground">{issue}</span>
-                  </div>
-                ))}
-                {qualityConfirmState.feedback.issues.length > 10 ? (
-                  <div className="text-xs text-muted-foreground">
-                    另有 {qualityConfirmState.feedback.issues.length - 10} 项未列出
-                  </div>
-                ) : null}
-              </div>
-              <DialogFooter className="gap-2">
-                <Button
-                  variant="outline"
-                  onClick={handleSaveAsIs}
-                >
-                  按当前内容保存
-                </Button>
-                <Button
-                  onClick={handleAutoFixFromModal}
-                  disabled={isStreaming}
-                >
-                  自动修复
-                </Button>
-              </DialogFooter>
-            </DialogContent>
-          </Dialog>
         ) : null}
       </div>
     </div>

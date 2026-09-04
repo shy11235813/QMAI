@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useRef } from "react"
 import { X, Check, SkipForward, Edit3, ListChecks } from "lucide-react"
-import type { AiWorkflowMode, LegacyAiWorkflowMode } from "@/lib/agent/workflow-mode"
-import { getWorkflowModeLabel, resolveAiWorkflowMode } from "@/lib/agent/workflow-mode"
+import type { AiWorkflowMode } from "@/lib/agent/workflow-mode"
+import { getWorkflowModeLabel } from "@/lib/agent/workflow-mode"
 export { buildChapterPlanSelfCheckPrompt } from "@/lib/novel/chapter-plan-self-check"
 
 export const CHAPTER_PLAN_MARKER_START = "<!-- chapter_plan -->"
@@ -39,7 +39,13 @@ export function extractChapterPlan(fullContent: string): { plan: string; body: s
   if (startIdx < 0) return extractUnmarkedChapterPlan(fullContent)
   const contentStart = startIdx + CHAPTER_PLAN_MARKER_START.length
   const endIdx = fullContent.indexOf(CHAPTER_PLAN_MARKER_END, contentStart)
-  if (endIdx < 0) return null
+  if (endIdx < 0) {
+    // 有开始标记但缺结束标记（输出被截断或模型漏写）：把开始标记之后的
+    // 全部内容当作计划，而不是直接判定失败导致不弹确认窗。
+    const truncatedPlan = fullContent.slice(contentStart).trim()
+    if (!truncatedPlan) return null
+    return { plan: truncatedPlan, body: fullContent.slice(0, startIdx).trim() }
+  }
   const plan = fullContent.slice(contentStart, endIdx).trim()
   const beforePlan = fullContent.slice(0, startIdx).trim()
   const afterPlan = fullContent.slice(endIdx + CHAPTER_PLAN_MARKER_END.length).trim()
@@ -85,7 +91,7 @@ export function isChapterPlanExecutionFollowup(content: string): boolean {
 interface ChapterPlanConfirmDialogProps {
   open: boolean
   planContent: string
-  aiWorkflowMode: LegacyAiWorkflowMode
+  aiWorkflowMode: AiWorkflowMode
   onConfirm: () => void
   onSkip: () => void
   onModify?: (modifiedPlan: string) => void
@@ -105,8 +111,7 @@ export function ChapterPlanConfirmDialog({
   onRevisePlan,
   onCancel,
 }: ChapterPlanConfirmDialogProps) {
-  const resolvedAiWorkflowMode: AiWorkflowMode = resolveAiWorkflowMode(aiWorkflowMode)
-  const workflowModeLabel = getWorkflowModeLabel(resolvedAiWorkflowMode)
+  const workflowModeLabel = getWorkflowModeLabel(aiWorkflowMode)
   const [editing, setEditing] = useState(false)
   const [editedContent, setEditedContent] = useState(planContent)
   const [selfChecking, setSelfChecking] = useState(false)

@@ -7,7 +7,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
 import { realFs, createTempProject, writeFileRaw, fileExists, readFileRaw } from "@/test-helpers/fs-temp"
-import type { NovelConfig, RevisionFeedbackWindowConfig, SourceWatchConfig, RerankConfig } from "@/stores/wiki-store"
+import type { LlmConfig, NovelConfig, ProviderConfigs, RevisionFeedbackWindowConfig, SourceWatchConfig, RerankConfig } from "@/stores/wiki-store"
 import type { McpConfig } from "@/lib/mcp/config"
 
 vi.mock("@/commands/fs", () => realFs)
@@ -38,6 +38,10 @@ import {
   loadSourceWatchConfig,
   saveMcpConfig,
   loadMcpConfig,
+  loadLlmConfig,
+  loadProviderConfigs,
+  saveProviderConfigs,
+  saveDefaultLlmModel,
 } from "./project-store"
 
 let tmp: { path: string; cleanup: () => Promise<void> }
@@ -51,6 +55,173 @@ afterEach(async () => {
   await tmp.cleanup()
 })
 
+it("silently migrates legacy main and provider context sizes on load", async () => {
+  const llmConfig: LlmConfig = {
+    provider: "custom",
+    apiKey: "key",
+    model: "model-a",
+    customEndpoint: "https://example.com/v1",
+    ollamaUrl: "",
+    maxContextSize: 128_000,
+  }
+  const providerConfigs: ProviderConfigs = {
+    custom: {
+      apiKey: "key",
+      model: "model-a",
+      maxContextSize: 32_768,
+      enabled: false,
+    },
+  }
+  inMemoryStore.set("llmConfig", llmConfig)
+  inMemoryStore.set("providerConfigs", providerConfigs)
+
+  expect((await loadLlmConfig())?.maxContextSize).toBe(204_800)
+  expect((await loadProviderConfigs())?.custom?.maxContextSize).toBe(204_800)
+  expect((inMemoryStore.get("llmConfig") as LlmConfig).maxContextSize).toBe(204_800)
+  expect((inMemoryStore.get("providerConfigs") as ProviderConfigs).custom?.enabled).toBe(false)
+})
+
+describe("DeepSeek window migration", () => {
+  it("lifts a stale saved window to 1M once, then leaves the user in control", async () => {
+    // The runtime used to force DeepSeek to 1M, hiding whatever was saved.
+    // Removing that forcing would expose these stale values, so they are
+    // lifted once — after which a deliberate reduction must stick.
+    inMemoryStore.set("llmConfig", {
+      provider: "custom",
+      apiKey: "key",
+      model: "deepseek-chat",
+      customEndpoint: "https://api.deepseek.com/v1",
+      ollamaUrl: "",
+      maxContextSize: 262_144,
+    } satisfies LlmConfig)
+    inMemoryStore.set("providerConfigs", {
+      deepseek: { apiKey: "key", model: "deepseek-chat", maxContextSize: 262_144 },
+    } satisfies ProviderConfigs)
+
+    expect((await loadLlmConfig())?.maxContextSize).toBe(1_000_000)
+    expect((await loadProviderConfigs())?.deepseek?.maxContextSize).toBe(1_000_000)
+
+    inMemoryStore.set("llmConfig", {
+      ...(inMemoryStore.get("llmConfig") as LlmConfig),
+      maxContextSize: 262_144,
+    })
+    inMemoryStore.set("providerConfigs", {
+      deepseek: { apiKey: "key", model: "deepseek-chat", maxContextSize: 262_144 },
+    } satisfies ProviderConfigs)
+
+    expect((await loadLlmConfig())?.maxContextSize).toBe(262_144)
+    expect((await loadProviderConfigs())?.deepseek?.maxContextSize).toBe(262_144)
+  })
+
+  it("leaves third-party hosts serving DeepSeek models alone", async () => {
+    // 1M is DeepSeek's own figure; gateways reselling the model set their own.
+    inMemoryStore.set("llmConfig", {
+      provider: "custom",
+      apiKey: "key",
+      model: "deepseek-ai/deepseek-v4-pro",
+      customEndpoint: "https://api.atlascloud.ai/v1",
+      ollamaUrl: "",
+      maxContextSize: 262_144,
+    } satisfies LlmConfig)
+
+    expect((await loadLlmConfig())?.maxContextSize).toBe(262_144)
+  })
+})
+
+describe("Codex CLI timeout migration", () => {
+  it("rewrites old active and provider timeouts to 40 minutes once", async () => {
+    inMemoryStore.set("llmConfig", {
+      provider: "codex-cli",
+      apiKey: "",
+      model: "gpt-5.4-mini",
+      customEndpoint: "",
+      ollamaUrl: "",
+      maxContextSize: 204_800,
+      codexCliTimeoutMinutes: 20,
+    } satisfies LlmConfig)
+    inMemoryStore.set("providerConfigs", {
+      "codex-cli": { model: "gpt-5.4-mini", codexCliTimeoutMinutes: 20 },
+    } satisfies ProviderConfigs)
+
+    expect((await loadLlmConfig())?.codexCliTimeoutMinutes).toBe(40)
+    expect((await loadProviderConfigs())?.["codex-cli"]?.codexCliTimeoutMinutes).toBe(40)
+    expect((inMemoryStore.get("llmConfig") as LlmConfig).codexCliTimeoutMinutes).toBe(40)
+    expect((inMemoryStore.get("providerConfigs") as ProviderConfigs)["codex-cli"]?.codexCliTimeoutMinutes).toBe(40)
+
+    // Migration markers are now set. A later deliberate user reduction must stick.
+    inMemoryStore.set("llmConfig", {
+      ...(inMemoryStore.get("llmConfig") as LlmConfig),
+      codexCliTimeoutMinutes: 20,
+    })
+    inMemoryStore.set("providerConfigs", {
+      "codex-cli": { model: "gpt-5.4-mini", codexCliTimeoutMinutes: 20 },
+    } satisfies ProviderConfigs)
+
+    expect((await loadLlmConfig())?.codexCliTimeoutMinutes).toBe(20)
+    expect((await loadProviderConfigs())?.["codex-cli"]?.codexCliTimeoutMinutes).toBe(20)
+  })
+
+  it("fills a missing saved Codex provider timeout without changing larger values", async () => {
+    inMemoryStore.set("providerConfigs", {
+      "codex-cli": { model: "gpt-5.4-mini" },
+    } satisfies ProviderConfigs)
+    expect((await loadProviderConfigs())?.["codex-cli"]?.codexCliTimeoutMinutes).toBe(40)
+
+    inMemoryStore.clear()
+    inMemoryStore.set("providerConfigs", {
+      "codex-cli": { model: "gpt-5.4-mini", codexCliTimeoutMinutes: 60 },
+    } satisfies ProviderConfigs)
+    expect((await loadProviderConfigs())?.["codex-cli"]?.codexCliTimeoutMinutes).toBe(60)
+  })
+})
+
+describe("Codex CLI model migration", () => {
+  it("rewrites the old mini default to Terra once, then leaves the user in control", async () => {
+    inMemoryStore.set("llmConfig", {
+      provider: "codex-cli",
+      apiKey: "",
+      model: "gpt-5.4-mini",
+      customEndpoint: "",
+      ollamaUrl: "",
+      maxContextSize: 204_800,
+      codexCliTimeoutMinutes: 40,
+    } satisfies LlmConfig)
+    inMemoryStore.set("providerConfigs", {
+      "codex-cli": { model: "gpt-5.4-mini", codexCliTimeoutMinutes: 40 },
+    } satisfies ProviderConfigs)
+
+    expect((await loadLlmConfig())?.model).toBe("gpt-5.6-terra")
+    expect((await loadProviderConfigs())?.["codex-cli"]?.model).toBe("gpt-5.6-terra")
+    expect((inMemoryStore.get("llmConfig") as LlmConfig).model).toBe("gpt-5.6-terra")
+    expect((inMemoryStore.get("providerConfigs") as ProviderConfigs)["codex-cli"]?.model).toBe("gpt-5.6-terra")
+
+    // Migration markers are now set. A later deliberate legacy selection must stick.
+    inMemoryStore.set("llmConfig", {
+      ...(inMemoryStore.get("llmConfig") as LlmConfig),
+      model: "gpt-5.4-mini",
+    })
+    inMemoryStore.set("providerConfigs", {
+      "codex-cli": { model: "gpt-5.4-mini", codexCliTimeoutMinutes: 40 },
+    } satisfies ProviderConfigs)
+
+    expect((await loadLlmConfig())?.model).toBe("gpt-5.4-mini")
+    expect((await loadProviderConfigs())?.["codex-cli"]?.model).toBe("gpt-5.4-mini")
+  })
+
+  it("fills a missing Codex model but preserves an explicit non-default model", async () => {
+    inMemoryStore.set("providerConfigs", {
+      "codex-cli": { model: "", codexCliTimeoutMinutes: 40 },
+    } satisfies ProviderConfigs)
+    expect((await loadProviderConfigs())?.["codex-cli"]?.model).toBe("gpt-5.6-terra")
+
+    inMemoryStore.clear()
+    inMemoryStore.set("providerConfigs", {
+      "codex-cli": { model: "gpt-5.4", codexCliTimeoutMinutes: 40 },
+    } satisfies ProviderConfigs)
+    expect((await loadProviderConfigs())?.["codex-cli"]?.model).toBe("gpt-5.4")
+  })
+})
+
 function makeNovelConfig(overrides: Partial<NovelConfig> = {}): NovelConfig {
   return {
     contextTokenBudget: 200000,
@@ -59,9 +230,8 @@ function makeNovelConfig(overrides: Partial<NovelConfig> = {}): NovelConfig {
     chapterTargetChars: 3000,
     autoIngestOnSave: true,
     autoExtractOnImport: true,
-    reviewBeforeSave: false,
     deepPreviousChaptersAnalysis: false,
-    deepChapterReview: true,
+    writingWebSearchEnabled: true,
     reviewReasoningEffort: "high",
     writingModel: "claude-4-sonnet",
     reviewModel: "claude-4-sonnet",
@@ -142,7 +312,40 @@ describe("novelConfig — project-directory persistence", () => {
     const config = makeNovelConfig({ contextTokenBudget: 100000, searchTopK: 15 })
     await saveNovelConfig(config, "proj-1", tmp.path)
     const loaded = await loadNovelConfig("proj-1", tmp.path)
-    expect(loaded).toEqual(config)
+    expect(loaded).toEqual({ ...config, contextTokenBudget: 0 })
+  })
+
+  it("keeps explicit follow-chat (empty defaultLlmModel) even when a legacy global model exists", async () => {
+    await saveDefaultLlmModel("openai/gpt-5.5")
+    const config = makeNovelConfig({
+      defaultLlmModel: "",
+      reviewModel: "",
+      summaryModel: "",
+      extractModel: "",
+      deAiModel: "",
+    })
+    await saveNovelConfig(config, "proj-follow", tmp.path)
+
+    const loaded = await loadNovelConfig("proj-follow", tmp.path)
+    expect(loaded?.defaultLlmModel).toBe("")
+    expect(loaded?.reviewModel).toBe("")
+    expect(loaded?.summaryModel).toBe("")
+    expect(loaded?.extractModel).toBe("")
+    expect(loaded?.deAiModel).toBe("")
+  })
+
+  it("fills defaultLlmModel from the legacy global slot only when the saved file lacks the field", async () => {
+    await saveDefaultLlmModel("openai/gpt-5.5")
+    const legacy = makeNovelConfig({ searchTopK: 9 })
+    const { defaultLlmModel: _omitted, ...withoutField } = legacy
+    await writeFileRaw(
+      `${tmp.path}/.qmai/novel-config.json`,
+      JSON.stringify(withoutField),
+    )
+
+    const loaded = await loadNovelConfig("proj-legacy-follow", tmp.path)
+    expect(loaded?.defaultLlmModel).toBe("openai/gpt-5.5")
+    expect(loaded?.searchTopK).toBe(9)
   })
 
   it("persists to .qmai/novel-config.json", async () => {
@@ -150,7 +353,7 @@ describe("novelConfig — project-directory persistence", () => {
     expect(await fileExists(`${tmp.path}/.qmai/novel-config.json`)).toBe(true)
     const raw = await readFileRaw(`${tmp.path}/.qmai/novel-config.json`)
     const parsed = JSON.parse(raw)
-    expect(parsed.contextTokenBudget).toBe(200000)
+    expect(parsed.contextTokenBudget).toBe(0)
   })
 
   it("returns null when neither file nor store has data", async () => {
@@ -198,7 +401,6 @@ describe("novelConfig — project-directory persistence", () => {
       recentSummaryWindow: 6,
       searchTopK: 8,
       autoIngestOnSave: false,
-      reviewBeforeSave: true,
       writingModel: "writer",
       reviewModel: "reviewer",
       summaryModel: "summarizer",
@@ -210,6 +412,7 @@ describe("novelConfig — project-directory persistence", () => {
     )
     const loaded = await loadNovelConfig("proj-legacy", tmp.path)
     expect(loaded?.autoExtractOnImport).toBe(true)
+    expect(loaded?.contextTokenBudget).toBe(0)
   })
 })
 
@@ -358,5 +561,30 @@ describe("mcpConfig persistence", () => {
     const loaded = await loadMcpConfig()
 
     expect(loaded).toEqual({ servers: [] })
+  })
+})
+
+describe("custom LLM providerConfigs persistence", () => {
+  it("roundtrips custom-* model configs across save and reload", async () => {
+    const configs: ProviderConfigs = {
+      openai: { apiKey: "sk-openai", enabled: true, model: "gpt-5.5" },
+      "custom-1710000000000": {
+        label: "自建 DeepSeek",
+        apiKey: "sk-custom",
+        model: "deepseek-v4",
+        baseUrl: "https://api.deepseek.com/v1",
+        apiMode: "chat_completions",
+        enabled: true,
+        savedModels: [{ id: "m1", name: "v4", model: "deepseek-v4", createdAt: 1 }],
+      },
+    }
+
+    await saveProviderConfigs(configs)
+    const loaded = await loadProviderConfigs()
+
+    expect(loaded?.["custom-1710000000000"]?.label).toBe("自建 DeepSeek")
+    expect(loaded?.["custom-1710000000000"]?.model).toBe("deepseek-v4")
+    expect(loaded?.["custom-1710000000000"]?.savedModels?.[0]?.model).toBe("deepseek-v4")
+    expect(loaded?.openai?.apiKey).toBe("sk-openai")
   })
 })

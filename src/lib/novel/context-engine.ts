@@ -1,5 +1,8 @@
-import { resolveContextPackTokenBudget } from "@/lib/context-budget"
-import { listDirectory, readFile } from "@/commands/fs"
+import {
+  charsPerTokenForLanguage,
+  resolveContextPackTokenBudget,
+} from "@/lib/context-budget"
+import { readFile } from "@/commands/fs"
 import i18n from "@/i18n"
 import { searchWiki, tokenizeQuery } from "@/lib/search"
 import { normalizePath } from "@/lib/path-utils"
@@ -10,10 +13,8 @@ import { listSnapshots, loadSnapshot, type ChapterSnapshot } from "./chapter-ing
 import { buildRevisionDirectives } from "./revision-feedback"
 import { extractChapterOutlineStatus } from "./outline-quality-check"
 import { loadCognitionState, cognitionToContextText } from "./character-cognition"
-import { getChapterVolumes } from "./volume"
 import { isAuthoritativeGenerationPath, isHistoricalProjectionSnippet, novelMixedSearch } from "./search-adapter"
 import { rerankCandidates } from "@/lib/rerank"
-import type { FileNode } from "@/types/wiki"
 import {
   DataSourceRegistry,
   type ContextLoadContext,
@@ -22,10 +23,12 @@ import {
 import { getAllDataSources, getDataSourcesForCategories } from "./context-data-sources"
 import type { DataSourceCategory } from "./classification"
 import {
-  buildNovelVectorSnippet,
-  selectRelevantNovelVectorResults,
-} from "./vector-relevance"
-import { stripOutlineFrontmatter } from "./outline-markdown"
+  buildOutlineContext,
+  buildVolumeContext,
+  capOutlineSourcesToBudget,
+  loadOutlineDocumentIndex,
+  resolveChapterOutline,
+} from "./outline-context-index"
 
 const FIELD_PRIORITY: Record<string, number> = {
   sectionBriefing: 0,
@@ -39,6 +42,8 @@ const FIELD_PRIORITY: Record<string, number> = {
   previousChapterEnding: 8,
   characterStates: 9,
   characterAuras: 10,
+  /** Keep with stable core fields; must not share a slot with characterAuras. */
+  storyFrameworkBinding: 5.5,
   foreshadowingStates: 11,
   recentChapterContents: 12,
   revisionDirectives: 13,
@@ -69,12 +74,16 @@ export interface ContextPack {
   task: string
   chapterGoal: string
   outline: string
+  /** 仅供写作实体补搜提取候选名称，不注入任务书、正文或审稿提示词。 */
+  entitySearchOutline?: string
   recentChapterContents?: string[]
   recentSummaries: string[]
   previousChapterEnding: string
   characterStates: string
   soulDoc: string
   characterAuras: string
+  /** Active story-framework binding text; empty when unbound. */
+  storyFrameworkBinding: string
   cognitionStates: string
   foreshadowingStates: string
   sectionBriefing?: string
@@ -218,6 +227,13 @@ async function buildContextPackFromRawData(
     rawData.chapterOutline, 
     context.chapterNumber
   )
+
+  const entitySearchOutline = selectWritingEntitySearchOutline({
+    chapterOutline: rawData.chapterOutline,
+    volumeContext: rawData.volumeContext,
+    chapterGoal,
+    outline: rawData.outline,
+  })
   
   // 合并大纲信息
   const mergedOutline = joinNonEmpty([
@@ -245,6 +261,7 @@ async function buildContextPackFromRawData(
     task: context.task,
     chapterGoal,
     outline: mergedOutline,
+    entitySearchOutline,
     recentChapterContents,
     recentSummaries,
     previousChapterEnding,
@@ -252,6 +269,9 @@ async function buildContextPackFromRawData(
     soulDoc: rawData.soulDoc,
     sectionBriefing: rawData.sectionBriefing || "",
     characterAuras,
+    storyFrameworkBinding: typeof rawData.storyFrameworkBinding === "string"
+      ? rawData.storyFrameworkBinding
+      : "",
     cognitionStates: rawData.cognitionText,
     foreshadowingStates,
     timeline,
@@ -274,7 +294,7 @@ async function buildContextPackFromRawData(
   }
 }
 
-export function extractChapterNumberFromTask(task: string): number | undefined {
+function extractChapterNumberFromTask(task: string): number | undefined {
   const patterns = [
     /\u7b2c\s*(\d+)\s*\u7ae0/i,
     /chapter\s*(\d+)/i,
@@ -298,7 +318,7 @@ export function selectLookbackChapterNumbers(chapterNumber: number, lookback: nu
   return result
 }
 
-export function mergeForeshadowingSignals(signals: string[], searchResults: string): string {
+function mergeForeshadowingSignals(signals: string[], searchResults: string): string {
   const normalized = signals
     .map((signal) => signal.trim())
     .filter(Boolean)
@@ -321,7 +341,7 @@ export function mergeForeshadowingSignals(signals: string[], searchResults: stri
   return sections.filter(Boolean).join("\n\n")
 }
 
-export function buildChapterGoal(outline: string, chapterOutline: string, chapterNumber?: number): string {
+function buildChapterGoal(outline: string, chapterOutline: string, chapterNumber?: number): string {
   const parts: string[] = []
   const fromOutline = extractChapterGoal(outline, chapterNumber)
   const fromChapterOutline = extractChapterGoal(chapterOutline, chapterNumber)
@@ -330,7 +350,7 @@ export function buildChapterGoal(outline: string, chapterOutline: string, chapte
   return parts.join("\n")
 }
 
-export function buildMustDo(chapterGoal: string, previousChapterEnding: string, foreshadowingStates: string): string {
+function buildMustDo(chapterGoal: string, previousChapterEnding: string, foreshadowingStates: string): string {
   const items: string[] = []
   chapterGoal.split("\n").map((line) => line.trim()).filter(Boolean).forEach((line) => items.push(`- ${line}`))
   if (previousChapterEnding.trim()) {
@@ -345,7 +365,7 @@ export function buildMustDo(chapterGoal: string, previousChapterEnding: string, 
   return items.join("\n")
 }
 
-export function buildMustAvoid(canonRules: string, timeline: string, characterStates: string): string {
+function buildMustAvoid(canonRules: string, timeline: string, characterStates: string): string {
   const items: string[] = []
   if (canonRules.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.canonRules", { value: canonRules.trim() }))
   if (timeline.trim()) items.push(i18n.t("novel.contextPack.mustAvoid.timeline", { value: timeline.trim() }))
@@ -353,7 +373,7 @@ export function buildMustAvoid(canonRules: string, timeline: string, characterSt
   return items.join("\n")
 }
 
-export function buildNextChapterAdvice(input: {
+function buildNextChapterAdvice(input: {
   chapterGoal: string
   recentSummaries: string[]
   previousChapterEnding: string
@@ -390,17 +410,37 @@ export function joinNonEmpty(parts: string[], separator: string): string {
   return parts.map((part) => part.trim()).filter(Boolean).join(separator)
 }
 
+export function selectWritingEntitySearchOutline(input: {
+  chapterOutline?: string
+  volumeContext?: string
+  chapterGoal?: string
+  outline?: string
+}): string {
+  for (const candidate of [
+    input.chapterOutline,
+    input.volumeContext,
+    input.chapterGoal,
+    input.outline,
+  ]) {
+    const normalized = candidate?.trim() ?? ""
+    if (normalized) return normalized
+  }
+  return ""
+}
+
 function emptyPack(task: string): ContextPack {
   return {
     task,
     chapterGoal: "",
     outline: "",
+    entitySearchOutline: "",
     recentChapterContents: [],
     recentSummaries: [],
     previousChapterEnding: "",
     characterStates: "",
     soulDoc: "",
     characterAuras: "",
+    storyFrameworkBinding: "",
     cognitionStates: "",
     foreshadowingStates: "",
     sectionBriefing: "",
@@ -417,43 +457,12 @@ function emptyPack(task: string): ContextPack {
   }
 }
 
-export async function readOutlineContent(pp: string): Promise<string> {
+export async function readOutlineContent(pp: string, chapterNumber?: number): Promise<string> {
   try {
-    const results = await searchWiki(pp, "outline type:outline")
-    if (results.length > 0) {
-      const contents = await Promise.all(
-        results.map(async (result) => {
-          try {
-            return stripOutlineFrontmatter(await readFile(result.path))
-          } catch {
-            return ""
-          }
-        }),
-      )
-      return joinNonEmpty(contents, "\n\n")
-    }
-  } catch {}
-  try {
-    const tree = await listDirectory(`${pp}/wiki/outlines`)
-    const files = flattenOutlineMarkdownFiles(tree).slice(0, 80)
-    const contents = await Promise.all(
-      files.map(async (file) => stripOutlineFrontmatter(await readFile(file.path)).trim()),
-    )
-    return joinNonEmpty(contents, "\n\n")
-  } catch {}
-  return ""
-}
-
-function flattenOutlineMarkdownFiles(nodes: FileNode[]): FileNode[] {
-  const files: FileNode[] = []
-  for (const node of nodes) {
-    if (node.is_dir) {
-      if (node.children) files.push(...flattenOutlineMarkdownFiles(node.children))
-      continue
-    }
-    if (node.name.toLowerCase().endsWith(".md")) files.push(node)
+    return buildOutlineContext(await loadOutlineDocumentIndex(pp), chapterNumber)
+  } catch {
+    return ""
   }
-  return files
 }
 
 function readFrontmatterChapterNumber(content: string): number | undefined {
@@ -494,6 +503,22 @@ function includesChapterMarker(text: string, chapterNumber: number): boolean {
     new RegExp(`chapter\\s*${chapterNumber}\\b`, "i").test(text)
 }
 
+function hasChapterHeading(content: string, chapterNumber: number): boolean {
+  const labels = chapterLabels(chapterNumber)
+  return content.split(/\r?\n/).some((line) => {
+    const compact = line.trim().replace(/\s+/g, "")
+    const heading = compact.replace(/^#{1,6}/, "")
+    if (heading === compact) return false
+    return labels.some((label) =>
+      heading === label ||
+      heading.startsWith(`${label}：`) ||
+      heading.startsWith(`${label}:`) ||
+      heading.startsWith(`${label}-`) ||
+      heading.startsWith(`${label}—`),
+    )
+  })
+}
+
 export function pickChapterOutlineByNumber(
   candidates: Array<{ path: string; content: string }>,
   chapterNumber: number,
@@ -502,50 +527,33 @@ export function pickChapterOutlineByNumber(
   if (frontmatterMatch) return frontmatterMatch.content.slice(0, 4000)
 
   const headingMatch = candidates.find((candidate) =>
-    includesChapterMarker(candidate.content, chapterNumber) || includesChapterMarker(candidate.path, chapterNumber),
+    hasChapterHeading(candidate.content, chapterNumber) || includesChapterMarker(candidate.path, chapterNumber),
   )
   if (headingMatch) return headingMatch.content.slice(0, 4000)
 
   return ""
 }
 
-async function readChapterOutlineDirect(pp: string, chapterNumber: number): Promise<string> {
+export async function readChapterOutlineContent(pp: string, chapterNumber?: number): Promise<string> {
+  if (!chapterNumber) return ""
   try {
-    const tree = await listDirectory(`${pp}/wiki/outlines`)
-    const files = flattenOutlineMarkdownFiles(tree)
-    const candidates = await Promise.all(
-      files.slice(0, 80).map(async (file) => ({
-        path: file.path,
-        content: await readFile(file.path).catch(() => ""),
-      })),
-    )
-    return pickChapterOutlineByNumber(
-      candidates.filter((candidate) => candidate.content.trim()),
-      chapterNumber,
-    )
+    const resolution = resolveChapterOutline(await loadOutlineDocumentIndex(pp), chapterNumber)
+    if (!resolution.content.trim()) return ""
+    return resolution.sourceKind === "standalone"
+      ? annotateChapterOutlineStatus(resolution.content)
+      : resolution.content
   } catch {
     return ""
   }
 }
 
-export async function readChapterOutlineContent(pp: string, chapterNumber?: number): Promise<string> {
+export async function readVolumeContextContent(pp: string, chapterNumber?: number): Promise<string> {
   if (!chapterNumber) return ""
-  const direct = await readChapterOutlineDirect(pp, chapterNumber)
-  if (direct.trim()) return annotateChapterOutlineStatus(direct)
-  const queries = [
-    `第${chapterNumber}章细纲 outline`,
-    `chapter ${chapterNumber} outline`,
-    `chapter_number:${chapterNumber} outline_type:chapter-outline`,
-  ]
-  for (const query of queries) {
-    try {
-      const results = await searchWiki(pp, query)
-      if (results.length > 0) {
-        return annotateChapterOutlineStatus(await readFile(results[0].path)).slice(0, 3000)
-      }
-    } catch {}
+  try {
+    return buildVolumeContext(await loadOutlineDocumentIndex(pp), chapterNumber)
+  } catch {
+    return ""
   }
-  return ""
 }
 
 export function annotateChapterOutlineStatus(content: string): string {
@@ -553,7 +561,7 @@ export function annotateChapterOutlineStatus(content: string): string {
   if (status === "已确认") return content
   const label = status === "未知" ? "未标明当前状态" : `当前状态为「${status}」`
   return [
-    `【章纲状态提示】该章纲${label}，普通 AI 会话生成正文前应提醒用户确认是否继续使用；不得自行补写或改写章纲。`,
+    `【章纲状态提示】该章纲${label}。本标记仅说明资料状态，不构成暂停生成、要求确认或向用户追问的指令；用户已明确要求生成目标章节时，应按章纲已有内容执行，不得自行补写或改写章纲。`,
     "",
     content,
   ].join("\n")
@@ -755,71 +763,7 @@ async function readVolumeContext(
   chapterNumber: number | undefined,
 ): Promise<string> {
   if (!chapterNumber) return ""
-  try {
-    const volumes = await getChapterVolumes(pp, chapterNumber)
-    if (volumes.length === 0) return ""
-    return volumes
-      .map(v => {
-        const parts = [`第${v.volumeNumber}卷：${v.title}`]
-        if (v.summary) parts.push(`概要：${v.summary}`)
-        if (v.chapterRangeStart !== undefined && v.chapterRangeEnd !== undefined) {
-          parts.push(`章节范围：第${v.chapterRangeStart}章 - 第${v.chapterRangeEnd}章`)
-        }
-        return parts.join("\n")
-      })
-      .join("\n\n")
-  } catch {
-    return ""
-  }
-}
-
-export async function searchRelevantContent(
-  pp: string,
-  task: string,
-  chapterNumber: number | undefined,
-  limit: number,
-): Promise<string> {
-  const tokens = tokenizeQuery(task)
-  const entityHints = tokens.filter(t => t.length >= 2).slice(0, 5)
-  const queryParts = [task]
-  if (chapterNumber) {
-    queryParts.push(`第${chapterNumber}章`)
-  }
-  if (entityHints.length > 0) {
-    queryParts.push(entityHints.join(" "), "伏笔", "人物", "设定", "时间线")
-  } else {
-    queryParts.push("伏笔", "人物", "设定")
-  }
-  const query = queryParts.join(" ")
-
-  const [keywordResults, indexResults, vectorResults] = await Promise.all([
-    searchWiki(pp, query).catch(() => []),
-    searchWiki(pp, `关键词索引 向量索引 ${task}`).catch(() => []),
-    runVectorSearchForContext(pp, query, limit).catch(() => []),
-  ])
-
-  const seen = new Set<string>()
-  const merged: string[] = []
-
-  const add = (title: string, snippet: string) => {
-    const key = `${title}|${snippet.slice(0, 50)}`
-    if (!seen.has(key)) {
-      seen.add(key)
-      merged.push(`- ${title}: ${snippet}`)
-    }
-  }
-
-  for (const r of keywordResults.slice(0, limit)) {
-    add(r.title, r.snippet ?? "")
-  }
-  for (const r of indexResults.slice(0, limit)) {
-    add(r.title, r.snippet ?? "")
-  }
-  for (const r of vectorResults.slice(0, limit)) {
-    add(r.title, r.snippet)
-  }
-
-  return merged.slice(0, Math.max(limit, limit * 2)).join("\n")
+  return readVolumeContextContent(pp, chapterNumber)
 }
 
 export async function searchRelevantContentUnified(
@@ -913,66 +857,13 @@ export async function searchRelevantContentUnified(
   return merged.slice(0, Math.max(limit * 2, limit)).join("\n")
 }
 
-async function runVectorSearchForContext(
-  pp: string,
-  query: string,
-  limit: number,
-): Promise<{ title: string; snippet: string; path: string }[]> {
-  const embCfg = useWikiStore.getState().embeddingConfig
-  if (!embCfg.enabled || !embCfg.model) return []
-
-  try {
-    const { searchByEmbedding } = await import("@/lib/embedding")
-    const vectorResults = await searchByEmbedding(pp, query, embCfg, Math.max(limit * 2, 10))
-    const relevantResults = selectRelevantNovelVectorResults(vectorResults, limit)
-    if (relevantResults.length === 0) return []
-
-    const items: { title: string; snippet: string; path: string }[] = []
-    const dirs = ["entities", "concepts", "sources", "synthesis", "comparison", "queries"]
-
-    for (const vr of relevantResults) {
-      let found = false
-      for (const dir of dirs) {
-        const tryPath = `${pp}/wiki/${dir}/${vr.id}.md`
-        try {
-          const content = await readFile(tryPath)
-          const title = content.match(/^#\s+(.+)/m)?.[1]?.trim()
-            ?? content.match(/^---\ntitle:\s*(.+)/m)?.[1]?.trim()
-            ?? vr.id
-          const matchedSnippet = buildNovelVectorSnippet(vr)
-          items.push({
-            title,
-            snippet: matchedSnippet || content.slice(0, 300).replace(/\n/g, " "),
-            path: tryPath,
-          })
-          found = true
-          break
-        } catch {}
-      }
-      if (!found) {
-        const tryPath = `${pp}/wiki/${vr.id}.md`
-        try {
-          const content = await readFile(tryPath)
-          const matchedSnippet = buildNovelVectorSnippet(vr)
-          items.push({
-            title: vr.id,
-            snippet: matchedSnippet || content.slice(0, 300).replace(/\n/g, " "),
-            path: tryPath,
-          })
-        } catch {}
-      }
-    }
-    return items
-  } catch {
-    return []
-  }
-}
-
 export async function searchGraphRelevantContent(
   pp: string,
   task: string,
   _chapterNumber: number | undefined,
+  limit = 10,
 ): Promise<string> {
+  const topK = Math.max(1, Math.floor(limit) || 10)
   try {
     const { buildRetrievalGraph, getRelatedNodes } = await import("@/lib/graph-relevance")
     const graph = await buildRetrievalGraph(pp)
@@ -1028,7 +919,7 @@ export async function searchGraphRelevantContent(
     scoredNodes.sort((a, b) => b.relevance - a.relevance)
     const topNodes = await rerankCandidates(
       task,
-      scoredNodes.slice(0, 10).map((node, index) => ({
+      scoredNodes.slice(0, topK).map((node, index) => ({
         id: `graph:${index}:${node.title}`,
         title: node.title,
         snippet: node.snippet,
@@ -1036,10 +927,10 @@ export async function searchGraphRelevantContent(
         relevance: node.relevance,
       })),
       {
-        topK: 10,
+        topK,
         purpose: "用于补充图谱关联上下文，优先保留和当前任务最直接相关的关联节点。",
       },
-    ).catch(() => scoredNodes.slice(0, 10))
+    ).catch(() => scoredNodes.slice(0, topK))
 
     const nodeResults = topNodes.length > 0
       ? topNodes.map(
@@ -1051,7 +942,7 @@ export async function searchGraphRelevantContent(
     let communityResults = ""
     try {
       const { searchCommunitySummaries } = await import("./community-summary")
-      communityResults = await searchCommunitySummaries(pp, task, 3)
+      communityResults = await searchCommunitySummaries(pp, task, topK)
     } catch {
       // 社区摘要检索失败不影响主流程
     }
@@ -1062,7 +953,7 @@ export async function searchGraphRelevantContent(
   }
 }
 
-export function extractChapterGoal(outline: string, chapterNumber?: number): string {
+function extractChapterGoal(outline: string, chapterNumber?: number): string {
   if (!chapterNumber || !outline) return ""
   const cleaned = outline.replace(/^---[\s\S]*?---\s*/m, "").trim()
   for (const line of cleaned.split(/\r?\n/)) {
@@ -1097,6 +988,7 @@ const FIELD_CONFIGS: FieldConfig[] = [
   { titleKey: "novel.contextPack.mustAvoid.title", fieldKey: "mustAvoid" },
   { titleKey: "novel.contextPack.nextChapterAdvice.title", fieldKey: "nextChapterAdvice" },
   { titleKey: "novel.contextPack.soulDoc", fieldKey: "soulDoc" },
+  { titleKey: "novel.contextPack.storyFrameworkBinding", fieldKey: "storyFrameworkBinding" },
   { titleKey: "novel.contextPack.recentRevisionDirectives", fieldKey: "revisionDirectives" },
   { titleKey: "novel.contextPack.requiredOutline", fieldKey: "outline" },
   { titleKey: "novel.contextPack.recentChapterContents", fieldKey: "recentChapterContents" },
@@ -1198,7 +1090,9 @@ export function trimContextPack(
   const resolvedTokenBudget = tokenBudget && tokenBudget > 0
     ? tokenBudget
     : resolveContextPackTokenBudget({ maxContextSize: options?.maxContextSize })
-  const targetChars = resolvedTokenBudget * 4
+  // Match the token estimator: CJK ≈ 1 char/token, English ≈ 4 chars/token.
+  // A hardcoded ×4 over-admits Chinese after maxContextSize became real tokens.
+  const targetChars = Math.floor(resolvedTokenBudget * charsPerTokenForLanguage())
 
   if (totalChars <= targetChars) {
     for (const { title, content } of fieldData) {
@@ -1248,7 +1142,9 @@ export function trimContextPack(
     const originalFieldChars = nextField.charCount
     
     if (targetContentChars > minKeepChars && nextField.charCount > targetContentChars) {
-      const trimmedContent = trimFieldContent(nextField.content, targetContentChars)
+      const trimmedContent = nextField.fieldKey === "outline" && typeof nextField.content === "string"
+        ? capOutlineSourcesToBudget(nextField.content, targetContentChars)
+        : trimFieldContent(nextField.content, targetContentChars)
       const keptContentChars = Array.isArray(trimmedContent)
         ? trimmedContent.reduce((sum, item) => sum + item.length, 0)
         : trimmedContent.length

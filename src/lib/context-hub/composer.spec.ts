@@ -4,6 +4,8 @@ import type { ContextPack } from "@/lib/novel/context-engine"
 import { composeContext } from "./composer"
 import { estimateContextTokens } from "./token-estimator"
 
+const dependencyStamp = { fingerprint: "test", sourceCount: 0, kinds: [] }
+
 function pack(overrides: Partial<ContextPack> = {}): ContextPack {
   return {
     task: "续写第二章",
@@ -15,6 +17,7 @@ function pack(overrides: Partial<ContextPack> = {}): ContextPack {
     characterStates: "林默：保持怀疑",
     soulDoc: "克制、现实主义悬疑",
     characterAuras: "",
+    storyFrameworkBinding: "",
     cognitionStates: "",
     foreshadowingStates: "旧车票尚未解释",
     timeline: "第二天清晨",
@@ -33,7 +36,7 @@ function pack(overrides: Partial<ContextPack> = {}): ContextPack {
 
 describe("composeContext", () => {
   it("keeps the stable core byte-identical with fixed field ordering", () => {
-    const input = { contextPack: pack(), dependencies: { outline: 1 } }
+    const input = { contextPack: pack(), dependencyStamp }
     const first = composeContext(input)
     const second = composeContext(input)
 
@@ -42,10 +45,38 @@ describe("composeContext", () => {
     expect(first.stableCore).not.toContain("updatedAt")
   })
 
+  it("injects story framework binding into the stable core when present", () => {
+    const result = composeContext({
+      contextPack: pack({
+        storyFrameworkBinding: "# 故事框架绑定\n- 框架标题：测试框架\n- 目标章节数：100",
+      }),
+      dependencyStamp,
+    })
+    expect(result.stableCore).toContain("故事框架绑定")
+    expect(result.stableCore).toContain("测试框架")
+  })
+
+  it("keeps candidate, injected and saved tokens conserved under one fragment pipeline", () => {
+    const result = composeContext({
+      contextPack: pack({
+        recentChapterContents: Array.from({ length: 8 }, (_, index) => `第${index + 1}章原文：${"情节".repeat(400)}`),
+        searchResults: "低优先级".repeat(200),
+      }),
+      sessionSummary: "会话摘要内容",
+      dependencyStamp,
+      confidence: 0.9,
+      tokenBudget: 1200,
+    })
+    expect(result.stats.estimatedSavedTokens).toBe(
+      Math.max(0, result.stats.candidateTokens - (result.stats.composedTokens ?? 0)),
+    )
+    expect(result.stats.fragmentTraces?.length).toBeGreaterThan(0)
+  })
+
   it("places explicit references ahead of automatically selected dynamic context", () => {
     const result = composeContext({
       contextPack: pack(),
-      dependencies: {},
+      dependencyStamp,
       referenceContext: ["@引用：人物/林默.md\n林默怕水"],
     })
 
@@ -55,7 +86,7 @@ describe("composeContext", () => {
   it("expands to chapter originals when confidence is low", () => {
     const result = composeContext({
       contextPack: pack({ recentChapterContents: ["第一章原文"], searchResults: "补充检索" }),
-      dependencies: {},
+      dependencyStamp,
       confidence: 0.4,
     })
 
@@ -67,7 +98,7 @@ describe("composeContext", () => {
   it("trims low-priority search content before required task facts", () => {
     const result = composeContext({
       contextPack: pack({ searchResults: "低相关背景".repeat(500) }),
-      dependencies: {},
+      dependencyStamp,
       tokenBudget: 180,
       confidence: 0.9,
     })
@@ -85,7 +116,7 @@ describe("composeContext", () => {
         searchResults: "候选检索".repeat(500),
       }),
       sessionSummary: "当前会话已确认：继续第二章，不揭露凶手。",
-      dependencies: {},
+      dependencyStamp,
       confidence: 0.9,
       tokenBudget: 6000,
     })
@@ -99,7 +130,7 @@ describe("composeContext", () => {
         recentChapterContents: ["章节原文".repeat(1000)],
         searchResults: "低优先级检索".repeat(100),
       }),
-      dependencies: {},
+      dependencyStamp,
       confidence: 0.9,
       tokenBudget: 100_000,
     }
@@ -109,15 +140,15 @@ describe("composeContext", () => {
       sessionSummary: "会话摘要".repeat(100),
       referenceContext: ["显式引用".repeat(100)],
     })
-    const baseComposed = base.stats.stableTokens + base.stats.summaryTokens + base.stats.dynamicTokens
-    const supplementedComposed = supplemented.stats.stableTokens
-      + supplemented.stats.summaryTokens
-      + supplemented.stats.dynamicTokens
 
-    expect(base.stats.estimatedSavedTokens).toBeGreaterThan(0)
-    expect(supplemented.stats.estimatedSavedTokens).toBe(base.stats.estimatedSavedTokens)
-    expect(supplemented.stats.candidateTokens - base.stats.candidateTokens)
-      .toBe(supplementedComposed - baseComposed)
+    expect(base.stats.estimatedSavedTokens).toBe(
+      Math.max(0, base.stats.candidateTokens - (base.stats.composedTokens ?? 0)),
+    )
+    expect(supplemented.stats.estimatedSavedTokens).toBe(
+      Math.max(0, supplemented.stats.candidateTokens - (supplemented.stats.composedTokens ?? 0)),
+    )
+    expect(supplemented.stats.candidateTokens).toBeGreaterThan(base.stats.candidateTokens)
+    expect(supplemented.stats.composedTokens ?? 0).toBeGreaterThan(base.stats.composedTokens ?? 0)
   })
 
   it("稳定核心和必需片段都不能突破总 Token 预算", () => {
@@ -131,7 +162,7 @@ describe("composeContext", () => {
         mustDo: "必须做到".repeat(500),
       }),
       sessionSummary: "会话摘要".repeat(1000),
-      dependencies: {},
+      dependencyStamp,
       tokenBudget: 800,
     })
 
@@ -146,13 +177,13 @@ describe("composeContext", () => {
   it("无显式预算时按模型上下文窗口安全比例计算，而不是写死上限", () => {
     const large = composeContext({
       contextPack: pack(),
-      dependencies: {},
+      dependencyStamp,
       maxContextSize: 204_800,
       tokenBudget: 0,
     })
     const small = composeContext({
       contextPack: pack(),
-      dependencies: {},
+      dependencyStamp,
       maxContextSize: 32_000,
       tokenBudget: 0,
     })

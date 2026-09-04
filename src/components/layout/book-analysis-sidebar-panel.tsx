@@ -17,7 +17,6 @@ import { listCharacterAuras } from "@/lib/novel/character-aura"
 import { PanelHeaderWithHelp } from "@/components/layout/panel-header-with-help"
 import type { BookAnalysisMetadata } from "@/lib/novel/book-analysis/types"
 import { BookAnalysisInputDialog } from "@/components/novel/book-analysis-input-dialog"
-import { BookAnalysisImportTaskPanel } from "@/components/novel/book-analysis-import-task-panel"
 
 interface BookItem {
   id: string
@@ -40,25 +39,12 @@ export function BookAnalysisSidebarPanel() {
   const cancelTask = useBookAnalysisStore((s) => s.cancelTask)
   const requestReopenChapterSelection = useBookAnalysisStore((s) => s.requestReopenChapterSelection)
   const deletePublishedBook = useBookAnalysisImportStore((s) => s.deletePublishedBook)
-  const importBatches = useBookAnalysisImportStore((s) => s.batches) ?? []
-  const importTasks = useBookAnalysisImportStore((s) => s.tasks) ?? []
   const createBatch = useBookAnalysisImportStore((s) => s.createBatch)
-  const continueImport = useBookAnalysisImportStore((s) => s.continueTask)
-  const regenerateImport = useBookAnalysisImportStore((s) => s.regenerateTask)
-  const cancelImport = useBookAnalysisImportStore((s) => s.cancelTask)
-  const cancelAllQueued = useBookAnalysisImportStore((s) => s.cancelAllQueued)
-  const deleteFailed = useBookAnalysisImportStore((s) => s.deleteFailedTask)
-  const renameCompleted = useBookAnalysisImportStore((s) => s.renameCompletedTask)
-  const collapsed = useBookAnalysisImportStore((s) => s.panelCollapsed)
-  const setCollapsed = useBookAnalysisImportStore((s) => s.setPanelCollapsed)
   const [books, setBooks] = useState<BookItem[]>([])
   const [loading, setLoading] = useState(false)
   const [selectedBookId, setSelectedBookId] = useState<string | null>(null)
   const [bookAuraCount, setBookAuraCount] = useState<Record<string, number>>({})
   const [inputOpen, setInputOpen] = useState(false)
-  const multiBatchIds = new Set(importBatches.filter((batch) => batch.taskIds.length > 1 && !batch.panelDismissedAt).map((batch) => batch.id))
-  const visibleBatches = importBatches.filter((batch) => multiBatchIds.has(batch.id))
-  const visibleImportTasks = importTasks.filter((task) => multiBatchIds.has(task.batchId))
 
   // 正在运行的任务：识别已完成的任务退出"运行中"，不再显示 Loader2 转圈
   const runningTasks = tasks.filter((t) => t.status === "running" && t.progress.recognitionStatus !== "done")
@@ -231,45 +217,30 @@ export function BookAnalysisSidebarPanel() {
   return (
     <div className="flex h-full flex-col">
       {/* 标题栏 */}
-      <div className="flex shrink-0 items-center justify-between border-b px-3 py-2">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2">
         <div className="min-w-0">
           <PanelHeaderWithHelp title="作品库" helpKey="bookAnalysis" />
           <div className="mt-0.5 text-xs text-muted-foreground">
             已分析 {books.length} 部作品
           </div>
         </div>
-        <Button
-          type="button"
-          size="icon"
-          variant="ghost"
-          className="h-8 w-8"
-          onClick={loadBooks}
-          disabled={loading}
-          title="刷新列表"
-        >
-          <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-        </Button>
-        <Button type="button" size="icon" variant="ghost" className="h-8 w-8" onClick={() => setInputOpen(true)} title="导入小说">
-          <Plus className="h-4 w-4" />
-        </Button>
+        <div className="flex shrink-0 items-center">
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="h-8 w-8"
+            onClick={loadBooks}
+            disabled={loading}
+            title="刷新列表"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+          </Button>
+          <Button type="button" size="icon" variant="ghost" className="h-8 w-8" onClick={() => setInputOpen(true)} title="导入小说">
+            <Plus className="h-4 w-4" />
+          </Button>
+        </div>
       </div>
-
-      <BookAnalysisImportTaskPanel
-        batches={visibleBatches}
-        tasks={visibleImportTasks}
-        collapsed={collapsed}
-        onCollapsedChange={setCollapsed}
-        onContinue={(id) => void continueImport(id)}
-        onRegenerate={(id) => void regenerateImport(id)}
-        onCancel={(id) => void cancelImport(id)}
-        onCancelAllQueued={(id) => void cancelAllQueued(id)}
-        onDeleteFailed={(id) => void deleteFailed(id)}
-        onRenameCompleted={(id, title) => void renameCompleted(id, title)}
-        onOpenBook={(id) => {
-          setSelectedLibraryBookId(id)
-          setActiveView("bookAnalysis")
-        }}
-      />
 
       {/* 作品列表 */}
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2">

@@ -5,6 +5,53 @@ import type { ContextTrace } from "@/lib/agent/context-trace"
 import type { ContextHubSnapshotRef } from "@/lib/context-hub/types"
 
 describe("ContextTracePanel selected skills", () => {
+  it("renders provider, model, finish reason, all tool calls and fallback status", () => {
+    const trace: ContextTrace = {
+      id: "trace-required-workflow",
+      startedAt: 1,
+      finishedAt: 5,
+      status: "error",
+      toolCalls: [],
+      contextInfo: {
+        intent: "write_chapter",
+        confidence: 1,
+        routeSource: "default",
+        loadedSources: [],
+        blockedSources: [],
+        retrievalHits: [],
+        trimmedSections: [],
+        requiredToolDiagnostics: {
+          requiredTools: ["run_chapter_workflow"],
+          satisfiedTools: [],
+          missingTools: ["run_chapter_workflow"],
+          fallbackAttempted: true,
+          fallbackTool: "run_chapter_workflow",
+          fallbackStatus: "error",
+          fallbackError: "正文为空",
+          provider: "custom",
+          model: "deepseek-chat",
+          reasoningMode: "enabled",
+          roundsUsed: 2,
+          finishReasons: ["tool_calls", "stop"],
+          observedToolCalls: [
+            { round: 1, index: 0, name: "read_outline" },
+            { round: 1, index: 1, name: "run_chapter_workflow" },
+          ],
+        },
+      },
+    }
+
+    const html = renderToStaticMarkup(<ContextTracePanel trace={trace} />)
+
+    expect(html).toContain("必调工作流诊断")
+    expect(html).toContain("deepseek-chat")
+    expect(html).toContain("tool_calls、stop")
+    expect(html).toContain("工具调用（2）")
+    expect(html).toContain("read_outline")
+    expect(html).toContain("run_chapter_workflow")
+    expect(html).toContain("正文为空")
+  })
+
   it("renders local cache and token composition without claiming a provider hit", () => {
     const trace: ContextTrace = {
       id: "trace-context-hub",
@@ -21,9 +68,7 @@ describe("ContextTracePanel selected skills", () => {
         retrievalHits: [],
         trimmedSections: [],
         contextHub: {
-          hits: 4,
-          refreshed: 1,
-          failures: 0,
+          cacheHits: 4, reloaded: 1, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
           stableTokens: 1200,
           summaryTokens: 180,
           dynamicTokens: 420,
@@ -40,16 +85,14 @@ describe("ContextTracePanel selected skills", () => {
 
     expect(html).toContain("上下文中控")
     expect(html).not.toContain("4ms")
-    expect(html).toContain("本轮缓存事件：命中 4，刷新 1，失败 0")
-    expect(html).toContain("稳定核心 1,200 Token")
-    expect(html).toContain("会话摘要 180 Token")
-    expect(html).toContain("动态片段 420 Token")
-    expect(html).toContain("上下文压缩预计减少 1,400 Token（44%）")
-    expect(html).toContain("已发送稳定前缀，是否命中以供应商返回为准")
+    expect(html).toContain("本次命中 4 项")
+    expect(html).toContain("命中率 80%")
+    expect(html).toContain("节省约 1,400 Token")
+    expect(html).not.toContain("本轮数据源")
     expect(html).not.toContain("供应商已确认命中")
   })
 
-  it("only reports a confirmed provider hit when cached token usage exists", () => {
+  it("shows single-line summary with zero hits when provider cache was not hit", () => {
     const trace: ContextTrace = {
       id: "trace-provider-cache-hit",
       startedAt: 1,
@@ -65,9 +108,7 @@ describe("ContextTracePanel selected skills", () => {
         retrievalHits: [],
         trimmedSections: [],
         contextHub: {
-          hits: 0,
-          refreshed: 2,
-          failures: 0,
+          cacheHits: 0, reloaded: 2, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
           stableTokens: 900,
           summaryTokens: 0,
           dynamicTokens: 300,
@@ -86,12 +127,63 @@ describe("ContextTracePanel selected skills", () => {
 
     const html = renderToStaticMarkup(<ContextTracePanel trace={trace} />)
 
-    expect(html).toContain("低置信度扩展：已启用")
-    expect(html).toContain("供应商已确认命中 768 Token（输入占比 50%）")
-    expect(html).toContain("供应商新写入缓存 256 Token")
+    expect(html).toContain("本次命中 0 项")
+    expect(html).toContain("命中率 0%")
+    expect(html).toContain("节省约 600 Token")
+    expect(html).not.toContain("低置信度扩展")
+    expect(html).not.toContain("供应商已确认命中")
   })
 
-  it("uses the shared cache viewer when a persisted snapshot reference exists", () => {
+  it("shows single-line summary and hides Codex thread diagnostics", () => {
+    const trace: ContextTrace = {
+      id: "trace-codex-thread-total",
+      startedAt: 1,
+      status: "done",
+      toolCalls: [],
+      contextInfo: {
+        intent: "write_chapter",
+        confidence: 1,
+        routeSource: "default",
+        loadedSources: [],
+        blockedSources: [],
+        retrievalHits: [],
+        trimmedSections: [],
+        contextHub: {
+          cacheHits: 1, reloaded: 0, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
+          stableTokens: 100,
+          summaryTokens: 0,
+          dynamicTokens: 20,
+          candidateTokens: 120,
+          estimatedSavedTokens: 0,
+          estimatedSavedPercent: 0,
+          expanded: false,
+          providerCacheEnabled: true,
+          providerUsageReported: true,
+          providerInputTokens: 125_732,
+          providerCachedTokens: 120_576,
+          requestDiagnostics: {
+            requestCount: 0,
+            requestCountAvailable: false,
+            usageScope: "provider_thread",
+            providerUsageAvailable: true,
+            inputTokens: 3_676_375,
+            outputTokens: 7_926,
+            cacheReadTokens: 3_533_312,
+            cacheWriteTokens: 0,
+          },
+        },
+      },
+    }
+
+    const html = renderToStaticMarkup(<ContextTracePanel trace={trace} />)
+
+    expect(html).toContain("本次命中 1 项")
+    expect(html).toContain("命中率 100%")
+    expect(html).toContain("节省约 0 Token")
+    expect(html).not.toContain("Codex 线程累计实际用量")
+  })
+
+  it("shows single-line summary when a persisted snapshot reference exists", () => {
     const trace: ContextTrace = {
       id: "trace-snapshot",
       startedAt: 1,
@@ -112,9 +204,7 @@ describe("ContextTracePanel selected skills", () => {
       surface: "ai-chat",
       createdAt: 10,
       stats: {
-        hits: 2,
-        refreshed: 1,
-        failures: 0,
+        cacheHits: 2, reloaded: 1, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
         stableTokens: 100,
         summaryTokens: 20,
         dynamicTokens: 30,
@@ -130,8 +220,83 @@ describe("ContextTracePanel selected skills", () => {
       <ContextTracePanel trace={trace} contextHubSnapshot={contextHubSnapshot} />,
     )
 
-    expect(html).toContain("展开上下文中控")
-    expect(html).toContain("本轮缓存事件：命中 2，刷新 1，失败 0")
+    expect(html).toContain("上下文中控")
+    expect(html).toContain("本次命中 2 项")
+    expect(html).toContain("命中率 67%")
+    expect(html).toContain("节省约 150 Token")
+    expect(html).not.toContain("展开上下文中控")
+  })
+
+  it("shows single-line summary and hides request cache diagnostics", () => {
+    const trace: ContextTrace = {
+      id: "trace-request-cache",
+      startedAt: 1,
+      status: "done",
+      toolCalls: [],
+      contextInfo: {
+        intent: "write_chapter",
+        confidence: 1,
+        routeSource: "default",
+        loadedSources: [],
+        blockedSources: [],
+        retrievalHits: [],
+        trimmedSections: [],
+        contextHub: {
+          cacheHits: 1, reloaded: 0, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
+          stableTokens: 100,
+          summaryTokens: 20,
+          dynamicTokens: 30,
+          candidateTokens: 200,
+          estimatedSavedTokens: 50,
+          estimatedSavedPercent: 25,
+          expanded: false,
+          providerCacheEnabled: true,
+          requestDiagnostics: {
+            requestCount: 2,
+            providerUsageAvailable: true,
+            requests: [
+              {
+                provider: "openai",
+                model: "gpt-test",
+                apiMode: "chat_completions",
+                prefixFingerprint: "abcdef0123456789",
+                startedAt: 1_000,
+                finishedAt: 1_400,
+                durationMs: 400,
+                firstResponseMs: 120,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 500,
+                status: "success",
+              },
+              {
+                provider: "openai",
+                model: "gpt-test",
+                apiMode: "chat_completions",
+                prefixFingerprint: "abcdef0123456789",
+                startedAt: 2_000,
+                finishedAt: 2_300,
+                durationMs: 300,
+                firstResponseMs: 80,
+                startGapMs: 1_000,
+                idleGapMs: 600,
+                cacheReadTokens: 500,
+                cacheWriteTokens: 0,
+                status: "success",
+              },
+            ],
+            omittedRequestCount: 4,
+          },
+        },
+      },
+    }
+
+    const html = renderToStaticMarkup(<ContextTracePanel trace={trace} />)
+
+    expect(html).toContain("本次命中 1 项")
+    expect(html).toContain("命中率 100%")
+    expect(html).toContain("节省约 50 Token")
+    expect(html).not.toContain("供应商前缀")
+    expect(html).not.toContain("请求缓存与间隔")
   })
 
   it("renders web search trace entries in the overview", () => {

@@ -1,9 +1,9 @@
 import type { PrePlugin, PrePluginInput, PrePluginOutput } from "../pipeline"
 import type { ContextPack, TrimResult } from "@/lib/novel/context-engine"
 import { resolveContextPackTokenBudget } from "@/lib/context-budget"
-import { useWikiStore } from "@/stores/wiki-store"
+import { getEffectiveMaxContextSize } from "@/lib/llm-providers"
 
-export interface TrimContextPluginDeps {
+interface TrimContextPluginDeps {
   contextPackToPromptFn?: (pack: ContextPack, tokenBudget?: number, options?: { excludeOutline?: boolean }) => string
   trimContextPackFn?: (pack: ContextPack, tokenBudget?: number, options?: { excludeOutline?: boolean }) => TrimResult
   tokenBudget?: number
@@ -92,10 +92,7 @@ export function createTrimContextPlugin(deps: TrimContextPluginDeps = {}): PrePl
 }
 
 function resolveTokenBudget(input: PrePluginInput): number {
-  const maxContextSize = input.agentConfig?.llmConfig?.maxContextSize
-  const contextTokenBudget = useWikiStore.getState().novelConfig?.contextTokenBudget
-  return resolveContextPackTokenBudget({
-    maxContextSize,
-    contextTokenBudget,
-  })
+  const llmConfig = input.agentConfig?.llmConfig
+  const maxContextSize = llmConfig ? getEffectiveMaxContextSize(llmConfig) : undefined
+  return resolveContextPackTokenBudget({ maxContextSize })
 }

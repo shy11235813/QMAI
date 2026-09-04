@@ -1,4 +1,5 @@
-import { Plus, User } from "lucide-react"
+import { useMemo } from "react"
+import { Plus, Trash2, User } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import type { BookAnalysisLibraryBook } from "@/lib/novel/book-analysis/library-state"
 
@@ -9,13 +10,21 @@ interface BookAnalysisCharacterPanelProps {
   onOpenSkillSelection: () => void
   onSelectCharacter: (characterId: string) => void
   onAddSelectedSkillsToSoul: (skillId: string) => void
+  onDeleteCharacter: (characterId: string) => void
 }
 
 const categoryLabels: Record<string, string> = {
   protagonist: "主角",
-  antagonist: "配角",
+  antagonist: "反派",
   supporting: "配角",
   minor: "次要配角",
+}
+
+const categoryOrder: Record<string, number> = {
+  protagonist: 0,
+  antagonist: 1,
+  supporting: 2,
+  minor: 3,
 }
 
 export function BookAnalysisCharacterPanel({
@@ -25,8 +34,19 @@ export function BookAnalysisCharacterPanel({
   onOpenSkillSelection,
   onSelectCharacter,
   onAddSelectedSkillsToSoul,
+  onDeleteCharacter,
 }: BookAnalysisCharacterPanelProps) {
-  const selectedCharacter = book.characters.find((character) => character.id === selectedCharacterId) ?? book.characters[0] ?? null
+  const sortedCharacters = useMemo(
+    () =>
+      [...book.characters].sort(
+        (a, b) =>
+          b.importance - a.importance ||
+          (categoryOrder[a.category] ?? 99) - (categoryOrder[b.category] ?? 99) ||
+          a.name.localeCompare(b.name, "zh-CN"),
+      ),
+    [book.characters],
+  )
+  const selectedCharacter = sortedCharacters.find((character) => character.id === selectedCharacterId) ?? sortedCharacters[0] ?? null
   const selectedSkill = selectedCharacter
     ? book.skills.find((skill) => skill.characterId === selectedCharacter.id || skill.characterName === selectedCharacter.name) ?? null
     : null
@@ -61,33 +81,45 @@ export function BookAnalysisCharacterPanel({
       </div>
       <div className="grid min-h-0 flex-1" style={{ gridTemplateColumns: "minmax(220px, 320px) 1fr" }}>
         <div className="min-h-0 space-y-2 overflow-y-auto border-r p-3">
-          {book.characters.length === 0 ? (
+          {sortedCharacters.length === 0 ? (
             <div className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">暂无角色数据。</div>
           ) : (
-            book.characters.map((character) => {
+            sortedCharacters.map((character) => {
               const active = selectedCharacter?.id === character.id
               const hasSkill = book.skills.some((skill) => skill.characterId === character.id || skill.characterName === character.name)
               return (
-                <button
+                <div
                   key={character.id}
-                  type="button"
-                  onClick={() => onSelectCharacter(character.id)}
-                  className={`w-full rounded-lg border p-3 text-left transition ${
+                  className={`w-full rounded-lg border p-3 transition ${
                     active ? "border-primary bg-primary/5" : "hover:bg-muted"
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onSelectCharacter(character.id)}
+                      className="min-w-0 flex-1 text-left"
+                    >
                       <div className="truncate text-sm font-medium">{character.name}</div>
                       <div className="mt-1 text-xs text-muted-foreground">
                         {categoryLabels[character.category] ?? character.category} · 重要度 {character.importance}/10
                       </div>
-                    </div>
+                    </button>
                     <span className="shrink-0 rounded-full border px-2 py-0.5 text-xs">
                       {hasSkill ? "已生成" : "未生成"}
                     </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 shrink-0 px-2 text-destructive hover:bg-destructive/10"
+                      aria-label={`删除角色${character.name}`}
+                      title="删除角色（含角色档案与 Skill）"
+                      onClick={() => onDeleteCharacter(character.id)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
                   </div>
-                </button>
+                </div>
               )
             })
           )}

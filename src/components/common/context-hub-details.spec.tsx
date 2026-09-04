@@ -2,9 +2,11 @@
 
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { ContextHubDetails } from "./context-hub-details"
 import { CONTEXT_CACHE_SCHEMA_VERSION, type ContextHubSnapshot } from "@/lib/context-hub/types"
+
+const dependencyStamp = { fingerprint: "test", sourceCount: 1, kinds: ["outline" as const] }
 
 const snapshot: ContextHubSnapshot = {
   schemaVersion: CONTEXT_CACHE_SCHEMA_VERSION,
@@ -12,9 +14,7 @@ const snapshot: ContextHubSnapshot = {
   surface: "ai-chat",
   createdAt: 10,
   stats: {
-    hits: 3,
-    refreshed: 2,
-    failures: 0,
+    cacheHits: 3, reloaded: 2, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
     stableTokens: 1200,
     summaryTokens: 60,
     dynamicTokens: 420,
@@ -32,20 +32,26 @@ const snapshot: ContextHubSnapshot = {
     {
       key: "data-source:outline",
       sourceName: "outline",
-      status: "hit",
+      status: "cache_hit",
+      dependencyStamp: { ...dependencyStamp, sourceCount: 3 },
       dependencyPaths: ["wiki/outlines/main.md"],
+      dependencyPathsTruncated: true,
     },
     {
       key: "stable-core:ai-chat",
       sourceName: "stableCore",
-      status: "refreshed",
+      status: "reloaded",
+      dependencyStamp,
       dependencyPaths: ["wiki/settings/world.md"],
+      dependencyPathsTruncated: false,
     },
     {
       key: "data-source:book-analysis",
       sourceName: "bookAnalysisReferences",
-      status: "hit",
+      status: "cache_hit",
+      dependencyStamp,
       dependencyPaths: [".qmai/book-analysis-context.json"],
+      dependencyPathsTruncated: false,
     },
   ],
   stableCore: "稳定核心正文",
@@ -77,104 +83,55 @@ describe("ContextHubDetails", () => {
     host.remove()
   })
 
-  it("loads the persisted snapshot and shows cache items plus all composed sections", async () => {
-    const loadSnapshot = vi.fn(async () => snapshot)
+  it("展示标题与单行摘要（本次命中/命中率/节省 token）", async () => {
     await act(async () => {
-      root.render(
-        <ContextHubDetails
-          reference={reference}
-          loadSnapshot={loadSnapshot}
-        />,
-      )
+      root.render(<ContextHubDetails reference={reference} />)
     })
 
     expect(host.textContent).toContain("上下文中控")
-    expect(host.textContent).toContain("命中 3")
-    expect(host.textContent).toContain("刷新 2")
-    expect(host.textContent).not.toContain("稳定核心正文")
-
-    const expandButton = host.querySelector<HTMLButtonElement>('button[aria-label="展开上下文中控"]')
-    await act(async () => {
-      expandButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }))
-    })
-
-    expect(loadSnapshot).toHaveBeenCalledWith(reference)
-    expect(host.textContent).toContain("大纲资料")
-    expect(host.textContent).toContain("拆书库分析")
-    expect(host.textContent).toContain("稳定核心缓存")
-    expect(host.textContent).toContain("wiki/outlines/main.md")
-    expect(host.textContent).toContain("稳定核心正文")
-    expect(host.textContent).toContain("供应商已确认命中 800 Token（输入占比 50%）")
-    expect(host.textContent).toContain("供应商新写入缓存 200 Token")
-    expect(host.innerHTML).toContain("max-h-96")
-    expect(host.innerHTML).toContain("overflow-y-auto")
-
-    const summaryTab = Array.from(host.querySelectorAll("button"))
-      .find((button) => button.textContent === "会话摘要")
-    await act(async () => {
-      summaryTab?.dispatchEvent(new MouseEvent("click", { bubbles: true }))
-    })
-    expect(host.textContent).toContain("会话摘要正文")
-
-    const dynamicTab = Array.from(host.querySelectorAll("button"))
-      .find((button) => button.textContent === "动态片段")
-    await act(async () => {
-      dynamicTab?.dispatchEvent(new MouseEvent("click", { bubbles: true }))
-    })
-    expect(host.textContent).toContain("动态片段正文")
+    expect(host.textContent).toContain("本次命中 3 项")
+    expect(host.textContent).toContain("命中率 60%")
+    expect(host.textContent).toContain("节省约 1,320 Token")
+    expect(host.textContent).not.toContain("本轮数据源")
+    expect(host.textContent).not.toContain("供应商已确认命中")
+    expect(host.textContent).not.toContain("展开上下文中控")
   })
 
-  it("keeps summary statistics visible when the snapshot cannot be read", async () => {
-    await act(async () => {
-      root.render(
-        <ContextHubDetails
-          reference={reference}
-          loadSnapshot={async () => null}
-        />,
-      )
-    })
-
-    const expandButton = host.querySelector<HTMLButtonElement>('button[aria-label="展开上下文中控"]')
-    await act(async () => {
-      expandButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }))
-    })
-
-    expect(host.textContent).toContain("命中 3")
-    expect(host.textContent).toContain("上下文快照不可用")
-  })
-
-  it("reloads an expanded snapshot when the same message receives a newer snapshot", async () => {
-    const newerSnapshot: ContextHubSnapshot = {
-      ...snapshot,
-      createdAt: 20,
-      stableCore: "续传后的稳定核心",
+  it("无数据源时显示友好文案", async () => {
+    const emptyStats = {
+      ...snapshot.stats,
+      cacheHits: 0, reloaded: 0, empty: 0, fallbackUsed: 0, readFailed: 0, writeFailed: 0,
     }
-    let currentSnapshot = snapshot
-    const loadSnapshot = vi.fn(async () => currentSnapshot)
-
     await act(async () => {
-      root.render(<ContextHubDetails reference={reference} loadSnapshot={loadSnapshot} />)
+      root.render(<ContextHubDetails reference={{ ...reference, stats: emptyStats }} />)
     })
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-label="展开上下文中控"]')
-        ?.dispatchEvent(new MouseEvent("click", { bubbles: true }))
-    })
-    expect(host.textContent).toContain("稳定核心正文")
+    expect(host.textContent).toContain("本轮无上下文数据")
+  })
 
-    currentSnapshot = newerSnapshot
-    const newerReference = {
-      id: "assistant:1:resume-2",
+  it("旧格式 stats 不渲染", async () => {
+    const legacyReference = {
+      id: "assistant:legacy",
       surface: "ai-chat" as const,
-      createdAt: newerSnapshot.createdAt,
-      stats: newerSnapshot.stats,
+      createdAt: 11,
+      stats: {
+        hits: 4,
+        refreshed: 1,
+        failures: 2,
+        stableTokens: 10,
+        summaryTokens: 0,
+        dynamicTokens: 5,
+        candidateTokens: 20,
+        estimatedSavedTokens: 5,
+        estimatedSavedPercent: 25,
+        expanded: false,
+        providerCacheEnabled: false,
+      },
     }
-    currentSnapshot = { ...newerSnapshot, id: newerReference.id }
+
     await act(async () => {
-      root.render(<ContextHubDetails reference={newerReference} loadSnapshot={loadSnapshot} />)
+      root.render(<ContextHubDetails reference={legacyReference as never} />)
     })
 
-    expect(loadSnapshot).toHaveBeenLastCalledWith(newerReference)
-    expect(host.textContent).toContain("续传后的稳定核心")
-    expect(host.textContent).not.toContain("稳定核心正文")
+    expect(host.textContent).toBe("")
   })
 })

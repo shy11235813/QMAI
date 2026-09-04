@@ -1,8 +1,11 @@
 import { useWikiStore, type LlmConfig, type NovelConfig, type ProviderOverride } from "@/stores/wiki-store"
-import { LLM_PRESETS } from "@/components/settings/llm-presets"
+import { findLlmPresetById } from "@/components/settings/llm-presets"
 import { resolveConfig } from "@/components/settings/preset-resolver"
 import { hasUsableLlm } from "@/lib/has-usable-llm"
+import { getEffectiveMaxContextSize, getEffectiveMaxOutputTokens } from "@/lib/llm-providers"
 import { getStableAvailableModelKey, getEffectiveSavedModels } from "@/lib/llm-model-keys"
+import { normalizeUserLlmConfig } from "@/lib/llm-context-size"
+import type { AiWorkflowMode } from "@/lib/agent/workflow-mode"
 
 export type NovelTaskType = "writing" | "review" | "summary" | "extract" | "lint" | "deAi"
 
@@ -16,11 +19,20 @@ function isConfigUsable(cfg: LlmConfig, providerConfigs: Record<string, Provider
   return hasUsableLlm(cfg, providerConfigs)
 }
 
-function toUnusableConfig(baseConfig: LlmConfig): LlmConfig {
-  return { ...baseConfig, ...UNUSABLE_LLM_CONFIG }
+function withEffectiveContextSize(config: LlmConfig): LlmConfig {
+  const normalized = normalizeUserLlmConfig(config)
+  return {
+    ...normalized,
+    maxContextSize: getEffectiveMaxContextSize(normalized),
+    maxOutputTokens: getEffectiveMaxOutputTokens(normalized),
+  }
 }
 
-export function isModelKeyRegistered(
+function toUnusableConfig(baseConfig: LlmConfig): LlmConfig {
+  return withEffectiveContextSize({ ...baseConfig, ...UNUSABLE_LLM_CONFIG })
+}
+
+function isModelKeyRegistered(
   targetModel: string,
   providerConfigs: Record<string, ProviderOverride>,
 ): boolean {
@@ -67,23 +79,23 @@ export function resolveModelConfig(
     const modelId = targetModel.slice(slashIdx + 1)
     const override = providerConfigs[providerId]
     if (override && getEffectiveSavedModels(override).some((m) => m.model === modelId)) {
-      const template = LLM_PRESETS.find((p) => p.id === providerId) ?? LLM_PRESETS.find((p) => p.id === "custom")
+      const template = findLlmPresetById(providerId) ?? findLlmPresetById("custom")
       if (template) {
-        return { ...resolveConfig(template, override, baseConfig), model: modelId }
+        return withEffectiveContextSize({ ...resolveConfig(template, override, baseConfig), model: modelId })
       }
     }
-    return { ...baseConfig, model: modelId }
+    return withEffectiveContextSize({ ...baseConfig, model: modelId })
   }
   // 回退：按纯模型名匹配（兼容旧数据）
   for (const [providerId, override] of Object.entries(providerConfigs)) {
     if (getEffectiveSavedModels(override).some((m) => m.model === targetModel)) {
-      const template = LLM_PRESETS.find((p) => p.id === providerId) ?? LLM_PRESETS.find((p) => p.id === "custom")
+      const template = findLlmPresetById(providerId) ?? findLlmPresetById("custom")
       if (template) {
-        return { ...resolveConfig(template, override, baseConfig), model: targetModel }
+        return withEffectiveContextSize({ ...resolveConfig(template, override, baseConfig), model: targetModel })
       }
     }
   }
-  return { ...baseConfig, model: targetModel }
+  return withEffectiveContextSize({ ...baseConfig, model: targetModel })
 }
 
 export function resolveUsableModelKey(
@@ -177,6 +189,22 @@ export function resolveNovelModel(
   }
 
   return toUnusableConfig(llmConfig)
+}
+
+/**
+ * 解析 AI 会话主 Agent 使用的模型。
+ * 快速模式像普通对话/大纲绘制一样由主 Agent 直接出稿，必须用聊天框选中的写作模型。
+ * 标准/严格模式主 Agent 只负责编排，继续用默认模型；正文由 chapterWritingLlmConfig 走聊天模型。
+ */
+export function resolveAgentSessionModel(
+  baseConfig: LlmConfig,
+  novelConfig: NovelConfig,
+  workflowMode: AiWorkflowMode,
+): LlmConfig {
+  if (workflowMode === "fast") {
+    return resolveNovelModel(baseConfig, novelConfig, "writing")
+  }
+  return resolveDefaultModel(baseConfig)
 }
 
 export function formatResolvedModelLabel(

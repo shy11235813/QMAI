@@ -11,7 +11,10 @@
 import { pauseQueue as pauseIngestQueue } from "@/lib/ingest-queue"
 import { useActivityStore } from "@/stores/activity-store"
 import { useChatStore } from "@/stores/chat-store"
+import { useFavoriteSkillStore } from "@/stores/favorite-skill-store"
+import { useOutlineChatStore } from "@/stores/outline-chat-store"
 import { useReviewStore } from "@/stores/review-store"
+import { disposeAllContextHubs } from "@/lib/context-hub/context-hub"
 
 export function resetProjectStores(): void {
   useChatStore.setState({
@@ -23,6 +26,15 @@ export function resetProjectStores(): void {
     streamingContents: {},
   })
 
+  useOutlineChatStore.setState({
+    conversations: [],
+    activeConversationId: null,
+    streamingContents: {},
+    runStates: {},
+    pendingReferenceTokens: [],
+    loaded: false,
+  })
+
   useReviewStore.setState({
     items: [],
   })
@@ -30,17 +42,35 @@ export function resetProjectStores(): void {
   useActivityStore.setState({
     items: [],
   })
+
+  // v4 R7：重置收藏 store 状态
+  // 只清空 currentProjectPath（退出项目后无当前项目）
+  // favorites 全局数据保留；loaded 保持 true（数据已加载，无需重新加载，退出项目后仍可查看收藏 Tab）
+  useFavoriteSkillStore.setState({
+    currentProjectPath: "",
+  })
 }
 
 export async function resetProjectState(): Promise<void> {
+  disposeAllContextHubs()
   resetProjectStores()
 
-  const [dedupQueueMod, graphMod, fileSyncMod, scheduledImportMod] = await Promise.allSettled([
-    import("@/lib/dedup-queue"),
-    import("@/lib/graph-relevance"),
-    import("@/lib/project-file-sync"),
-    import("@/lib/scheduled-import"),
-  ])
+  // View-switch restore key is process-global; clear so the next project cannot
+  // reopen another book's chapter via icon-sidebar session restore.
+  try {
+    sessionStorage.removeItem("lk-last-chapter-path")
+  } catch {
+    /* ignore quota / unavailable storage */
+  }
+
+  const [dedupQueueMod, foreshadowingCleanupQueueMod, graphMod, fileSyncMod, scheduledImportMod] =
+    await Promise.allSettled([
+      import("@/lib/dedup-queue"),
+      import("@/lib/foreshadowing-cleanup-queue"),
+      import("@/lib/graph-relevance"),
+      import("@/lib/project-file-sync"),
+      import("@/lib/scheduled-import"),
+    ])
 
   if (scheduledImportMod.status === "fulfilled") {
     try {
@@ -67,6 +97,19 @@ export async function resetProjectState(): Promise<void> {
     }
   } else {
     console.warn("[Reset Project State] Failed to load dedup-queue:", dedupQueueMod.reason)
+  }
+
+  if (foreshadowingCleanupQueueMod.status === "fulfilled") {
+    try {
+      await foreshadowingCleanupQueueMod.value.pauseForeshadowingCleanupQueue()
+    } catch (err) {
+      console.warn("[Reset Project State] foreshadowing cleanup pauseQueue failed:", err)
+    }
+  } else {
+    console.warn(
+      "[Reset Project State] Failed to load foreshadowing-cleanup-queue:",
+      foreshadowingCleanupQueueMod.reason,
+    )
   }
 
   if (graphMod.status === "fulfilled") {

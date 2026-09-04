@@ -6,7 +6,12 @@ import {
   writeFile,
   listDirectory,
 } from "@/commands/fs"
-import { computeContextBudget } from "@/lib/context-budget"
+import {
+  ANALYSIS_OUTPUT_FRAC,
+  RESPONSE_RESERVE_FRAC,
+  computeContextBudget,
+} from "@/lib/context-budget"
+import { normalizeUserLlmContextSize } from "@/lib/llm-context-size"
 import { streamChat } from "@/lib/llm-client"
 import type { LlmConfig } from "@/stores/wiki-store"
 import { useWikiStore } from "@/stores/wiki-store"
@@ -65,10 +70,6 @@ const LONG_SOURCE_CHUNK_MIN = 12_000
 const LONG_SOURCE_CHUNK_MAX = 60_000
 const LONG_SOURCE_DIGEST_MAX = 15_000
 const LONG_SOURCE_CHUNK_ANALYSIS_MAX = 40_000
-const INGEST_GENERATION_TOKENS_DEFAULT = 8_192
-const INGEST_GENERATION_TOKENS_128K = 16_384
-const INGEST_GENERATION_TOKENS_256K = 24_576
-const INGEST_GENERATION_TOKENS_512K = 32_768
 const REVIEW_STAGE_MIN_SIGNAL_CHARS = 10_000
 const REVIEW_STAGE_MIN_FILE_BLOCKS = 4
 
@@ -107,16 +108,16 @@ interface LongSourceCheckpoint {
 // tests. The live pipeline goes through parseFileBlocks() below, which
 // handles classes of LLM output this regex silently drops (see H1/H3/H5
 // in src/lib/ingest-parse.test.ts).
-export const FILE_BLOCK_REGEX = /---FILE:\s*([^\n]+?)\s*---\n([\s\S]*?)---END FILE---/g
+const FILE_BLOCK_REGEX = /---FILE:\s*([^\n]+?)\s*---\n([\s\S]*?)---END FILE---/g
 
 /** One FILE block extracted from an LLM's stage-2 output. */
-export interface ParsedFileBlock {
+interface ParsedFileBlock {
   path: string
   content: string
 }
 
 /** What the parser produced, with any non-fatal issues surfaced. */
-export interface ParseFileBlocksResult {
+interface ParseFileBlocksResult {
   blocks: ParsedFileBlock[]
   /** Human-readable notes for blocks we refused or couldn't close. Each
    *  one is also console.warn'd. UI can surface these so users see that
@@ -157,7 +158,7 @@ const CLOSER_LINE = /^---\s*END\s+FILE\s*---\s*$/i
  *
  * Exported for tests.
  */
-export function isSafeIngestPath(p: string): boolean {
+function isSafeIngestPath(p: string): boolean {
   if (typeof p !== "string" || p.trim().length === 0) return false
   // No control / NUL bytes anywhere.
   if (/[\x00-\x1f]/.test(p)) return false
@@ -223,7 +224,7 @@ const FENCE_LINE = /^\s{0,3}(```+|~~~+)/
  * stream-budget problem), and at least surfaces H2 as a warning so the
  * user isn't left wondering why a page is missing.
  */
-export function parseFileBlocks(text: string): ParseFileBlocksResult {
+function parseFileBlocks(text: string): ParseFileBlocksResult {
   // H1 fix: normalize CRLF to LF before anything else. Cheap and
   // covers the case where a proxy / server / LLM inserts Windows line
   // endings into the stream.
@@ -322,7 +323,7 @@ export function parseFileBlocks(text: string): ParseFileBlocksResult {
  * Build the language rule for ingest prompts.
  * Uses the user's configured output language, falling back to source content detection.
  */
-export function languageRule(sourceContent: string = ""): string {
+function languageRule(sourceContent: string = ""): string {
   return buildLanguageDirective(sourceContent)
 }
 
@@ -1220,9 +1221,9 @@ function clampNumber(value: number, min: number, max: number): number {
 export function computeIngestSourceBudget(
   maxContextSize: number | undefined,
   stableContextLength: number,
-  langScale?: number,
+  charsPerToken?: number,
 ): number {
-  const { maxCtx, responseReserve } = computeContextBudget(maxContextSize, langScale)
+  const { maxCtx, responseReserve } = computeContextBudget(maxContextSize, charsPerToken)
   const stableReserve = Math.min(Math.floor(maxCtx * 0.25), Math.max(12_000, stableContextLength))
   const instructionReserve = Math.max(12_000, Math.floor(maxCtx * 0.08))
   const available = maxCtx - responseReserve - stableReserve - instructionReserve
@@ -1230,36 +1231,34 @@ export function computeIngestSourceBudget(
   return clampNumber(Math.floor(available), LONG_SOURCE_MIN_BUDGET, upper)
 }
 
+/**
+ * Output budget for wiki page generation: window × RESPONSE_RESERVE_FRAC.
+ * Same formula every other long-form path uses; fitIngestOutputToWindow still
+ * clamps against remaining room after the packed prompt.
+ */
 export function computeIngestGenerationMaxTokens(
   maxContextSize: number | undefined,
-  langScale?: number,
 ): number {
-  const { maxCtx } = computeContextBudget(maxContextSize, langScale)
-  if (maxCtx >= 512_000) return INGEST_GENERATION_TOKENS_512K
-  if (maxCtx >= 256_000) return INGEST_GENERATION_TOKENS_256K
-  if (maxCtx >= 128_000) return INGEST_GENERATION_TOKENS_128K
-  return INGEST_GENERATION_TOKENS_DEFAULT
+  const windowTokens = normalizeUserLlmContextSize(maxContextSize)
+  return Math.max(INGEST_OUTPUT_TOKEN_FLOOR, Math.floor(windowTokens * RESPONSE_RESERVE_FRAC))
 }
 
 export function computeIngestReviewMaxTokens(
   maxContextSize: number | undefined,
-  langScale?: number,
 ): number {
-  return Math.min(8_192, Math.max(4_096, Math.floor(computeIngestGenerationMaxTokens(maxContextSize, langScale) / 2)))
+  const windowTokens = normalizeUserLlmContextSize(maxContextSize)
+  return Math.max(INGEST_OUTPUT_TOKEN_FLOOR, Math.floor(windowTokens * ANALYSIS_OUTPUT_FRAC))
 }
 
 /**
- * Output-token budget for the intermediate analysis passes (whole-source
- * analysis and per-chunk long-source analysis). Previously hard-coded to
- * 4096; now scales off the generation ladder so larger context windows get
- * a richer analysis, while staying capped well below a full page-generation
- * pass. Small windows retain the original 4096 floor.
+ * Output-token budget for intermediate analysis passes (whole-source and
+ * per-chunk). Uses the shared analysis fraction of the window.
  */
 export function computeIngestAnalysisMaxTokens(
   maxContextSize: number | undefined,
-  langScale?: number,
 ): number {
-  return Math.min(8_192, Math.max(4_096, Math.floor(computeIngestGenerationMaxTokens(maxContextSize, langScale) / 2)))
+  const windowTokens = normalizeUserLlmContextSize(maxContextSize)
+  return Math.max(INGEST_OUTPUT_TOKEN_FLOOR, Math.floor(windowTokens * ANALYSIS_OUTPUT_FRAC))
 }
 
 /** chars/token the ingest budgeting assumes; mirrors context-budget.ts. */
@@ -1271,22 +1270,22 @@ const INGEST_OUTPUT_TOKEN_FLOOR = 512
 
 /**
  * Clamp a desired output-token count so that (packed prompt + output) fits the
- * model's real token window. `desiredTokens` is the ladder value; we only ever
- * reduce it when the prompt already leaves less room than the ladder wants.
+ * model's real token window. `desiredTokens` is the window-fraction budget; we
+ * only ever reduce it when the prompt already leaves less room than that.
  *
- * Language-aware: CJK text is ~2.3x denser, so the same prompt consumes more
- * real tokens and leaves less room for output. The raw (unscaled) window is
- * the real token capacity (English-calibrated 4:1); the effective scale
- * recovers the true chars/token for the active language.
+ * Language-aware: CJK text is denser, so the same prompt consumes more real
+ * tokens and leaves less room for output. The English-calibrated window (4:1)
+ * recovers the real token capacity; the ratio against the active language's
+ * window recovers that language's true chars/token.
  */
 export function fitIngestOutputToWindow(
   maxContextSize: number | undefined,
   promptChars: number,
   desiredTokens: number,
-  langScale?: number,
+  charsPerToken?: number,
 ): number {
-  const rawWindow = computeContextBudget(maxContextSize, 1).maxCtx
-  const scaledWindow = computeContextBudget(maxContextSize, langScale).maxCtx
+  const rawWindow = computeContextBudget(maxContextSize, INGEST_CHARS_PER_TOKEN).maxCtx
+  const scaledWindow = computeContextBudget(maxContextSize, charsPerToken).maxCtx
   const scale = rawWindow > 0 ? scaledWindow / rawWindow : 1
   const windowTokens = rawWindow / INGEST_CHARS_PER_TOKEN
   const inputTokens = promptChars / (INGEST_CHARS_PER_TOKEN * scale)
@@ -1716,7 +1715,7 @@ async function analyzeLongSourceInChunks(
  * Step 1 prompt: AI reads the source and produces a structured analysis.
  * This is the "discussion" step — the AI reasons about the source before writing wiki pages.
  */
-export function buildAnalysisPrompt(
+function buildAnalysisPrompt(
   purpose: string,
   index: string,
   sourceContent: string = "",
@@ -1777,7 +1776,7 @@ export function buildAnalysisPrompt(
 /**
  * Step 2 prompt: AI takes its own analysis and generates wiki files + review items.
  */
-export function buildGenerationPrompt(schema: string, purpose: string, index: string, sourceFileName: string, overview?: string, sourceContent: string = ""): string {
+function buildGenerationPrompt(schema: string, purpose: string, index: string, sourceFileName: string, overview?: string, sourceContent: string = ""): string {
   // Use original filename (without extension) as the source summary page name
   const sourceBaseName = sourceFileName.replace(/\.[^.]+$/, "")
   const novelMode = useWikiStore.getState().novelMode
@@ -2163,100 +2162,6 @@ async function reembedSourceSummary(pp: string, fileName: string): Promise<void>
       err instanceof Error ? err.message : err,
     )
   }
-}
-
-export async function startIngest(
-  projectPath: string,
-  sourcePath: string,
-  llmConfig: LlmConfig,
-  signal?: AbortSignal,
-): Promise<void> {
-  const pp = normalizePath(projectPath)
-  const sp = normalizePath(sourcePath)
-  const store = getStore()
-  store.setMode("ingest")
-  store.setIngestSource(sp)
-  store.clearMessages()
-  // 清理所有流式状态
-  const activeId = store.activeConversationId
-  if (activeId) store.clearStreaming(activeId)
-
-  // Extract embedded images upfront — independent of the LLM call
-  // that follows. Done eagerly here (rather than in
-  // `executeIngestWrites`) so the images are on disk before the user
-  // even sees the analysis stream, and the cost is only paid once
-  // per source: a follow-up `executeIngestWrites` will reuse the
-  // already-extracted set rather than re-running pdfium.
-  // Failure-tolerant — `extractAndSaveSourceImages` returns [] on
-  // any error and logs internally; we never want image extraction
-  // to break the ingest chat flow.
-  void extractAndSaveSourceImages(pp, sp).catch((err) => {
-    console.warn(
-      `[startIngest:images] 预提取失败，文件 "${getFileName(sp)}"：`,
-      err instanceof Error ? err.message : err,
-    )
-  })
-
-  const [sourceContent, schema, purpose, index] = await Promise.all([
-    tryReadFile(sp),
-    tryReadFile(`${pp}/wiki/schema.md`),
-    tryReadFile(`${pp}/wiki/purpose.md`),
-    tryReadFile(`${pp}/wiki/index.md`),
-  ])
-
-  const fileName = getFileName(sp)
-
-  const systemPrompt = [
-    "You are a knowledgeable assistant helping to build a wiki from source documents.",
-    "",
-    languageRule(sourceContent),
-    "",
-    purpose ? `## Wiki Purpose\n${purpose}` : "",
-    schema ? `## Wiki Schema\n${schema}` : "",
-    index ? `## Current Wiki Index\n${index}` : "",
-  ]
-    .filter(Boolean)
-    .join("\n\n")
-
-  const userMessage = [
-    `I'm ingesting the following source file into my wiki: **${fileName}**`,
-    "",
-    "Please read it carefully and present the key takeaways, important concepts, and information that would be valuable to capture in the wiki. Highlight anything that relates to the wiki's purpose and schema.",
-    "",
-    "---",
-    `**File: ${fileName}**`,
-    "```",
-    sourceContent || "(empty file)",
-    "```",
-  ].join("\n")
-
-  store.addMessage("user", userMessage)
-  const convId = store.activeConversationId
-  if (convId) store.startStreaming(convId)
-
-  let accumulated = ""
-
-  await streamChat(
-    llmConfig,
-    [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userMessage },
-    ],
-    {
-      onToken: (token) => {
-        accumulated += token
-        const cid = getStore().activeConversationId
-        if (cid) getStore().appendStreamToken(token, cid)
-      },
-      onDone: () => {
-        getStore().finalizeStream(accumulated)
-      },
-      onError: (err) => {
-        getStore().finalizeStream(`Error during ingest: ${err.message}`)
-      },
-    },
-    signal,
-  )
 }
 
 export async function executeIngestWrites(

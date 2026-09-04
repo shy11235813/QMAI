@@ -5,7 +5,13 @@ import {
   isAzureOpenAiEndpoint,
 } from "@/lib/azure-openai"
 import { normalizeEndpoint } from "@/lib/endpoint-normalizer"
+import {
+  normalizeUserLlmContextSize,
+  normalizeUserLlmMaxOutputTokens,
+} from "@/lib/llm-context-size"
+import { RESPONSE_RESERVE_FRAC } from "./context-budget"
 import type { LlmUsage } from "./llm-usage"
+import { isThoughtDumpText } from "./thought-dump"
 import type { UserMemorySurface } from "./user-memory/types"
 
 /**
@@ -52,6 +58,14 @@ export interface ChatMessage {
   tool_calls?: ToolCall[]
   tool_call_id?: string
   name?: string
+  /**
+   * Chain-of-thought / reasoning content from thinking models
+   * (DeepSeek-R1, Qwen3, Kimi K2.x, etc.). Must be passed back
+   * on subsequent multi-turn requests or the API returns 400:
+   * "The `reasoning_content` in the thinking mode must be passed
+   * back to the API."
+   */
+  reasoning_content?: string
 }
 
 /**
@@ -88,6 +102,25 @@ interface ProviderConfig {
   buildBody: (messages: ChatMessage[], overrides?: RequestOverrides) => unknown
   parseStream: (line: string) => string | null
   parseUsage: (line: string) => LlmUsage | null
+  /**
+   * Extract the provider's finish/stop reason from an SSE line, so the
+   * stream-end path can distinguish a natural stop from a token-limit
+   * truncation ("length" / "max_tokens" / "MAX_TOKENS" / ...).
+   */
+  parseFinishReason: (line: string) => string | null
+}
+
+/**
+ * Finish/stop reasons that mean the provider cut the output because it
+ * hit a token limit, per wire: OpenAI "length", Anthropic "max_tokens",
+ * Gemini "MAX_TOKENS", Responses "max_output_tokens".
+ */
+export function isTruncationFinishReason(reason: string | null | undefined): boolean {
+  if (!reason) return false
+  const normalized = reason.toLowerCase()
+  return normalized === "length"
+    || normalized === "max_tokens"
+    || normalized === "max_output_tokens"
 }
 
 const JSON_CONTENT_TYPE = "application/json"
@@ -192,6 +225,23 @@ function parseOpenAiLine(line: string): string | null {
   }
 }
 
+/** SSE error objects (cursor-api-proxy agent_exit_*, OpenAI-style `{error:{message}}`). */
+export function parseOpenAiSseError(line: string): string | null {
+  const data = line.startsWith("data: ") ? line.slice(6).trim() : line.trim()
+  if (!data || data === "[DONE]") return null
+  try {
+    const parsed = JSON.parse(data) as { error?: { message?: string } | string }
+    if (typeof parsed.error === "string" && parsed.error.trim()) return parsed.error.trim()
+    if (parsed.error && typeof parsed.error === "object") {
+      const message = parsed.error.message?.trim()
+      if (message) return message
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
 function tokenCount(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value >= 0
     ? Math.floor(value)
@@ -233,6 +283,66 @@ function parseOpenAiUsage(line: string): LlmUsage | null {
         ?? tokenCount(raw.cache_read_input_tokens),
       cacheWriteInputTokens: tokenCount(raw.cache_creation_input_tokens),
     })
+  } catch {
+    return null
+  }
+}
+
+export function parseOpenAiFinishReason(line: string): string | null {
+  if (!line.startsWith("data: ")) return null
+  const data = line.slice(6).trim()
+  if (data === "[DONE]") return null
+  try {
+    const parsed = JSON.parse(data) as {
+      choices?: Array<{ finish_reason?: string | null }>
+    }
+    return parsed.choices?.[0]?.finish_reason ?? null
+  } catch {
+    return null
+  }
+}
+
+export function parseAnthropicFinishReason(line: string): string | null {
+  if (!line.startsWith("data: ")) return null
+  const data = line.slice(6).trim()
+  try {
+    const parsed = JSON.parse(data) as {
+      delta?: { stop_reason?: string | null }
+      message?: { stop_reason?: string | null }
+    }
+    // message_delta events carry delta.stop_reason ("max_tokens" on
+    // truncation); some proxies put it on message.stop_reason instead.
+    return parsed.delta?.stop_reason ?? parsed.message?.stop_reason ?? null
+  } catch {
+    return null
+  }
+}
+
+export function parseGoogleFinishReason(line: string): string | null {
+  if (!line.startsWith("data: ")) return null
+  const data = line.slice(6).trim()
+  try {
+    const parsed = JSON.parse(data) as {
+      candidates?: Array<{ finishReason?: string | null }>
+    }
+    return parsed.candidates?.[0]?.finishReason ?? null
+  } catch {
+    return null
+  }
+}
+
+export function parseResponsesFinishReason(line: string): string | null {
+  if (!line.startsWith("data: ")) return null
+  const data = line.slice(6).trim()
+  if (data === "[DONE]") return null
+  try {
+    const parsed = JSON.parse(data) as {
+      response?: {
+        status?: string
+        incomplete_details?: { reason?: string | null }
+      }
+    }
+    return parsed.response?.incomplete_details?.reason ?? null
   } catch {
     return null
   }
@@ -349,7 +459,11 @@ export function parseGoogleLine(line: string): string | null {
     let out = ""
     for (const p of parts) {
       if (p.thought) continue
-      if (p.text) out += p.text
+      if (!p.text) continue
+      // Gemini 3.x thought summaries often arrive as ordinary text parts
+      // with no `thought: true`. Drop those so they never enter onToken.
+      if (isThoughtDumpText(p.text)) continue
+      out += p.text
     }
     return out.length > 0 ? out : null
   } catch {
@@ -414,6 +528,64 @@ function toOpenAiContent(content: string | ContentBlock[]): unknown {
   })
 }
 
+/**
+ * Qwen3.5 / Qwen3.6 chat templates raise
+ * `System message must be at the beginning` when any `role=system`
+ * message is not index 0. That includes a second consecutive leading
+ * system. Do not reuse `isChatTemplateThinkingModel` — that matches
+ * every Qwen3 id, including qwen3-coder / qwen3-235b which do not
+ * ship this guard.
+ */
+function needsStrictLeadingSystemTemplate(model: string): boolean {
+  return /qwen[-_./]?3[._-]?[56](?:\b|[._+:-]|$)/i.test(model)
+}
+
+function flattenSystemText(content: ChatMessage["content"]): string {
+  if (typeof content === "string") return content
+  return content.map((block) => (block.type === "text" ? block.text : "")).join("")
+}
+
+function mergeSystemContents(systems: ChatMessage[]): ChatMessage["content"] {
+  const usesBlocks = systems.some((message) => Array.isArray(message.content))
+  if (!usesBlocks) {
+    return systems
+      .map((message) => flattenSystemText(message.content))
+      .filter((text) => text.length > 0)
+      .join("\n\n")
+  }
+  const blocks: ContentBlock[] = []
+  for (const [index, message] of systems.entries()) {
+    if (typeof message.content === "string") {
+      if (!message.content) continue
+      blocks.push({
+        type: "text",
+        text: index > 0 && blocks.length > 0 ? `\n\n${message.content}` : message.content,
+      })
+      continue
+    }
+    if (index > 0 && blocks.length > 0 && message.content.length > 0) {
+      blocks.push({ type: "text", text: "\n\n" })
+    }
+    for (const block of message.content) {
+      blocks.push(block)
+    }
+  }
+  return blocks
+}
+
+/**
+ * Fold every system message into a single leading system entry so
+ * Qwen3.5/3.6 templates accept the payload. Leaves user / assistant /
+ * tool order unchanged. Does not invent a system message when none exist.
+ */
+function coalesceSystemMessages(messages: ChatMessage[]): ChatMessage[] {
+  const systems = messages.filter((message) => message.role === "system")
+  if (systems.length === 0) return messages
+  if (systems.length === 1 && messages[0]?.role === "system") return messages
+  const rest = messages.filter((message) => message.role !== "system")
+  return [{ role: "system", content: mergeSystemContents(systems) }, ...rest]
+}
+
 function buildOpenAiBody(
   messages: ChatMessage[],
   overrides?: RequestOverrides,
@@ -427,6 +599,7 @@ function buildOpenAiBody(
     ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
     ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
     ...(m.name ? { name: m.name } : {}),
+    ...(m.reasoning_content?.trim() ? { reasoning_content: m.reasoning_content } : {}),
   }))
   const body: Record<string, unknown> = { messages: translated, stream: true, ...stripWireAgnosticOverrides(overrides) }
   if (overrides?.tools && overrides.tools.length > 0) {
@@ -454,9 +627,12 @@ function buildResponsesBody(
   messages: ChatMessage[],
   overrides?: RequestOverrides,
 ): Record<string, unknown> {
+  const wiredMessages = needsStrictLeadingSystemTemplate(config.model)
+    ? coalesceSystemMessages(messages)
+    : messages
   const body: Record<string, unknown> = {
     model: config.model,
-    input: messages.map((message) => ({
+    input: wiredMessages.map((message) => ({
       role: message.role,
       content: toResponsesContent(message.content),
     })),
@@ -477,13 +653,24 @@ function buildResponsesBody(
   return body
 }
 
-function stripWireAgnosticOverrides(overrides?: RequestOverrides): Omit<RequestOverrides, "reasoning" | "skipUserMemory" | "userMemorySurface" | "userMemoryProjectKey" | "userMemorySessionKey"> {
+function stripWireAgnosticOverrides(overrides?: RequestOverrides): Omit<
+  RequestOverrides,
+  | "reasoning"
+  | "skipUserMemory"
+  | "userMemorySurface"
+  | "userMemoryProjectKey"
+  | "userMemorySessionKey"
+  | "tools"
+  | "toolChoice"
+> {
   const {
     reasoning: _reasoning,
     skipUserMemory: _skipUserMemory,
     userMemorySurface: _userMemorySurface,
     userMemoryProjectKey: _userMemoryProjectKey,
     userMemorySessionKey: _userMemorySessionKey,
+    tools: _tools,
+    toolChoice: _toolChoice,
     ...rest
   } = overrides ?? {}
   return rest
@@ -503,12 +690,126 @@ function reasoningEffort(reasoning: ReasoningConfig): "low" | "medium" | "high" 
   return null
 }
 
+/**
+ * Total output tokens (thinking + final answer) a reasoning level needs in
+ * order to produce anything useful. Below this the model spends the whole
+ * allowance on `reasoning_content` and returns zero `content`, which surfaces
+ * as the "思考上限" error.
+ *
+ * This is a pure query. Two consumers act on it, both *before* the request
+ * body is built: `planLlmRequestBudget` raises the planned output to this
+ * floor (still bounded by the user's output cap and the context window), and
+ * the settings UI raises the user's configured output cap when they pick a
+ * reasoning level that needs more. Nothing may inflate `max_tokens` at
+ * body-build time — that happens after budgeting and would break the
+ * window conservation the planner just established.
+ */
+export function thinkingMinMaxTokens(reasoning: ReasoningConfig): number {
+  switch (reasoning.mode) {
+    case "low":
+      return 4096
+    case "medium":
+      return 8192
+    case "high":
+    case "max":
+      return 16384
+    case "custom":
+      if (reasoning.budgetTokens !== undefined) {
+        return reasoning.budgetTokens + 4096
+      }
+      return 8192
+    default:
+      return 0
+  }
+}
+
+/**
+ * Whether explicit thinking can be honoured within the output allowance the
+ * caller already decided on. An absent `max_tokens` means the provider
+ * default applies and we have no basis to judge, so thinking stays on.
+ *
+ * OpenAI-compatible endpoints expose thinking as a boolean with no budget
+ * field, so the only remedy when it does not fit is to turn thinking off —
+ * unlike the Anthropic path, which can shrink `budget_tokens` instead.
+ */
+function thinkingFitsInOutputBudget(
+  body: Record<string, unknown>,
+  reasoning: ReasoningConfig,
+): boolean {
+  const required = thinkingMinMaxTokens(reasoning)
+  if (required <= 0) return true
+  const planned = body.max_tokens
+  if (typeof planned !== "number") return true
+  return planned >= required
+}
+
 function isDeepSeekEndpoint(config: LlmConfig): boolean {
   return /deepseek/i.test(config.model) || /deepseek/i.test(config.customEndpoint)
 }
 
-function isQwenThinkingModel(model: string): boolean {
-  return /qwen[-_]?3/i.test(model)
+/**
+ * The context window to plan against, in tokens.
+ *
+ * Deliberately just the user's setting plus a fallback. Model-specific
+ * minimums used to be forced here, which meant the value in the settings UI
+ * and the value actually used could differ with nothing on screen to say so —
+ * for DeepSeek the window slider had no effect at all. Model defaults belong
+ * in the presets (`suggestedContextSize`), where the user can see and change
+ * them.
+ */
+export function getEffectiveMaxContextSize(config: LlmConfig): number {
+  return normalizeUserLlmContextSize(config.maxContextSize)
+}
+
+/** The declared output ceiling to plan against, in tokens. */
+export function getEffectiveMaxOutputTokens(config: LlmConfig): number {
+  return normalizeUserLlmMaxOutputTokens(config.maxOutputTokens)
+}
+
+/**
+ * Models that control chain-of-thought via the vLLM/SGLang-standard
+ * `chat_template_kwargs.enable_thinking` boolean.
+ *
+ * Covers:
+ *  - Qwen3 / Qwen3.5 / Qwen3.6 / Qwen3-Coder  (qwen3 prefix)
+ *  - Xiaomi MiMo v2.x  (mimo-v2-pro, mimo-v2.5-pro, mimo-v2-flash, …)
+ *
+ * When `enable_thinking` is false the model suppresses reasoning_content
+ * entirely; when true it streams CoT through that field before the
+ * final `content`. Third-party vLLM gateways serving these models use
+ * the same parameter, so model-name matching is sufficient.
+ */
+function isChatTemplateThinkingModel(model: string): boolean {
+  return /qwen[-_]?3/i.test(model) || /mimo/i.test(model)
+}
+
+/**
+ * Endpoint-level fallback for Xiaomi MiMo. If the user kept the default
+ * model name but changed nothing else, model-name matching already
+ * catches it. This also covers custom model ids on the MiMo Token Plan
+ * gateways (api.xiaomimimo.com / token-plan-cn.xiaomimimo.com).
+ */
+function isMiMoEndpoint(config: LlmConfig): boolean {
+  return /xiaomimimo\.com/i.test(config.customEndpoint)
+}
+
+/**
+ * GLM-5+ models on the official Zhipu BigModel API control thinking
+ * through a top-level `thinking` object: `{ type: "enabled" }` or
+ * `{ type: "disabled" }`. GLM-4.x and earlier do not support this
+ * parameter — sending it would cause a 400, so the version gate matters.
+ *
+ * Third-party GLM deployments (Atlas Cloud, NVIDIA NIM, vLLM self-host)
+ * may use a different convention; we only apply this adaptation to the
+ * official bigmodel.cn endpoint.
+ */
+function isGLMThinkingModel(model: string): boolean {
+  return /glm[-_]?5/i.test(model)
+}
+
+function isZhipuEndpoint(config: LlmConfig): boolean {
+  return /bigmodel\.cn/i.test(config.customEndpoint)
+    || /(^|[/:.])zhipu([/:.]|$)/i.test(config.customEndpoint)
 }
 
 function isKimiEndpoint(config: LlmConfig): boolean {
@@ -563,7 +864,12 @@ function buildOpenAiCompatibleBody(
   overrides?: RequestOverrides,
 ): Record<string, unknown> {
   const reasoning = effectiveReasoning(config, overrides)
-  const body: Record<string, unknown> = buildOpenAiBody(messages, stripWireAgnosticOverrides(overrides))
+  const wiredMessages = needsStrictLeadingSystemTemplate(config.model)
+    ? coalesceSystemMessages(messages)
+    : messages
+  // Pass full overrides: buildOpenAiBody strips internal/wire-agnostic
+  // fields (including tools/toolChoice) then re-emits tools + tool_choice.
+  const body: Record<string, unknown> = buildOpenAiBody(wiredMessages, overrides)
   if (
     config.provider === "openai"
     || config.provider === "azure"
@@ -582,6 +888,10 @@ function buildOpenAiCompatibleBody(
     if (reasoning.mode === "off") {
       body.thinking = { type: "disabled" }
     } else if (reasoning.mode !== "auto") {
+      if (!thinkingFitsInOutputBudget(body, reasoning)) {
+        body.thinking = { type: "disabled" }
+        return body
+      }
       body.thinking = { type: "enabled" }
       const effort = reasoningEffort(reasoning)
       if (effort) {
@@ -591,16 +901,38 @@ function buildOpenAiCompatibleBody(
     return body
   }
 
-  if (isQwenThinkingModel(config.model)) {
+  // 思考放不下时改为关闭，同时压掉 reasoning_effort，避免请求体自相矛盾
+  let thinkingSuppressed = false
+
+  // chat_template_kwargs 类型思考模型（Qwen3、MiMo）
+  // 同时检查模型名称和端点URL，双重保险确保MiMo等模型被正确识别
+  if (isChatTemplateThinkingModel(config.model) || isMiMoEndpoint(config)) {
     if (reasoning.mode === "off") {
       body.chat_template_kwargs = { enable_thinking: false }
     } else if (reasoning.mode !== "auto") {
-      body.chat_template_kwargs = { enable_thinking: true }
+      const fits = thinkingFitsInOutputBudget(body, reasoning)
+      body.chat_template_kwargs = { enable_thinking: fits }
+      if (!fits) thinkingSuppressed = true
+    }
+  }
+
+  // GLM-5+ 模型（智谱BigModel官方端点）使用顶层 thinking 对象控制思考
+  if (isGLMThinkingModel(config.model) && isZhipuEndpoint(config)) {
+    if (reasoning.mode === "off") {
+      body.thinking = { type: "disabled" }
+    } else if (reasoning.mode !== "auto") {
+      const fits = thinkingFitsInOutputBudget(body, reasoning)
+      body.thinking = { type: fits ? "enabled" : "disabled" }
+      if (!fits) thinkingSuppressed = true
     }
   }
 
   const effort = reasoningEffort(reasoning)
-  if ((config.provider === "openai" || config.provider === "azure" || config.provider === "custom") && effort) {
+  if (
+    !thinkingSuppressed
+    && (config.provider === "openai" || config.provider === "azure" || config.provider === "custom")
+    && effort
+  ) {
     body.reasoning_effort = effort
   }
 
@@ -679,7 +1011,21 @@ function buildAnthropicSystem(messages: ChatMessage[]): string | unknown[] | und
   return blocks.length > 0 ? blocks : undefined
 }
 
+function defaultAnthropicMaxTokens(config: LlmConfig): number {
+  // Anthropic requires max_tokens. Prefer the same window-fraction plan the
+  // HTTP kernel uses; never fall back to a vendor-hardcoded 4096.
+  const windowTokens = getEffectiveMaxContextSize(config)
+  return Math.max(
+    512,
+    Math.min(
+      getEffectiveMaxOutputTokens(config),
+      Math.floor(windowTokens * RESPONSE_RESERVE_FRAC),
+    ),
+  )
+}
+
 function buildAnthropicBody(
+  config: LlmConfig,
   messages: ChatMessage[],
   overrides?: RequestOverrides,
 ): Record<string, unknown> {
@@ -696,7 +1042,7 @@ function buildAnthropicBody(
     messages: conversationMessages,
     ...(system !== undefined ? { system } : {}),
     stream: true,
-    max_tokens: overrides?.max_tokens ?? 4096,
+    max_tokens: overrides?.max_tokens ?? defaultAnthropicMaxTokens(config),
     ...(overrides?.temperature !== undefined ? { temperature: overrides.temperature } : {}),
     ...(overrides?.top_p !== undefined ? { top_p: overrides.top_p } : {}),
     ...(overrides?.top_k !== undefined ? { top_k: overrides.top_k } : {}),
@@ -711,7 +1057,7 @@ function buildAnthropicBodyWithReasoning(
   messages: ChatMessage[],
   overrides?: RequestOverrides,
 ): Record<string, unknown> {
-  const body = buildAnthropicBody(messages, overrides)
+  const body = buildAnthropicBody(config, messages, overrides)
   const reasoning = effectiveReasoning(config, overrides)
   if (reasoning.mode === "auto" || reasoning.mode === "off") return body
 
@@ -723,12 +1069,13 @@ function buildAnthropicBodyWithReasoning(
         : reasoning.mode === "medium"
           ? 4096
         : 8192
-  const budgetTokens = Math.max(1024, budget)
-  const minAnswerTokens = 4096
-  const minTotalTokens = budgetTokens + minAnswerTokens
-  if ((body.max_tokens as number) < minTotalTokens) {
-    body.max_tokens = minTotalTokens
-  }
+  const maxOutputTokens = body.max_tokens as number
+  const minimumAnswerTokens = 512
+  const availableThinkingTokens = maxOutputTokens - minimumAnswerTokens
+  // Anthropic requires at least 1024 thinking tokens. Never inflate max_tokens
+  // beyond the workflow plan; disable explicit thinking when it cannot fit.
+  if (availableThinkingTokens < 1024) return body
+  const budgetTokens = Math.min(Math.max(1024, budget), availableThinkingTokens)
   body.thinking = { type: "enabled", budget_tokens: budgetTokens }
   delete body.temperature
   delete body.top_p
@@ -773,7 +1120,7 @@ function requiresBearerAuth(url: string): boolean {
  * A bug where this naively appended "/v1/messages" caused requests to
  * ".../v1/v1/messages" (404) whenever a user typed a URL ending in /v1.
  */
-export function buildAnthropicUrl(base: string): string {
+function buildAnthropicUrl(base: string): string {
   const trimmed = base.replace(/\/+$/, "")
   if (/\/v\d+\/messages$/i.test(trimmed)) return trimmed
   if (/\/v\d+$/i.test(trimmed)) return `${trimmed}/messages`
@@ -819,9 +1166,23 @@ function flattenGoogleSystemParts(content: string | ContentBlock[]): string {
   return content.map((b) => (b.type === "text" ? b.text : "")).join("")
 }
 
+function googleModelSupportsThinkingConfig(model: string): boolean {
+  const normalized = model.toLowerCase()
+  return /gemini-(2\.5|3(?:\.\d+)?|exp)/i.test(normalized) || /thinking/i.test(normalized)
+}
+
+function withHiddenGoogleThoughts(
+  thinkingConfig: Record<string, unknown>,
+  model?: string,
+): Record<string, unknown> {
+  if (!googleModelSupportsThinkingConfig(model ?? "")) return thinkingConfig
+  return { ...thinkingConfig, includeThoughts: false }
+}
+
 function buildGoogleBody(
   messages: ChatMessage[],
   overrides?: RequestOverrides,
+  model?: string,
 ): Record<string, unknown> {
   const systemMessages = messages.filter((m) => m.role === "system")
   const conversationMessages = messages.filter((m) => m.role !== "system")
@@ -860,7 +1221,7 @@ function buildGoogleBody(
     generationConfig.stopSequences = Array.isArray(overrides.stop) ? overrides.stop : [overrides.stop]
   }
   if (overrides?.reasoning?.mode === "off") {
-    generationConfig.thinkingConfig = { thinkingBudget: 0 }
+    generationConfig.thinkingConfig = withHiddenGoogleThoughts({ thinkingBudget: 0 }, model)
   } else if (overrides?.reasoning && overrides.reasoning.mode !== "auto") {
     const budget =
       overrides.reasoning.mode === "custom" && overrides.reasoning.budgetTokens !== undefined
@@ -870,7 +1231,11 @@ function buildGoogleBody(
           : overrides.reasoning.mode === "medium"
             ? 4096
             : 8192
-    generationConfig.thinkingConfig = { thinkingBudget: budget }
+    generationConfig.thinkingConfig = withHiddenGoogleThoughts({ thinkingBudget: budget }, model)
+  } else if (googleModelSupportsThinkingConfig(model ?? "")) {
+    // Gemini 3.x thinks by default. Keep internal thinking, but do not
+    // return thought summaries — they otherwise leak into chapter text.
+    generationConfig.thinkingConfig = { includeThoughts: false }
   }
 
   return {
@@ -897,6 +1262,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
         }),
         parseStream: parseOpenAiLine,
         parseUsage: parseOpenAiUsage,
+        parseFinishReason: parseOpenAiFinishReason,
       }
 
     case "anthropic": {
@@ -910,6 +1276,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
         }),
         parseStream: parseAnthropicLine,
         parseUsage: parseAnthropicUsage,
+        parseFinishReason: parseAnthropicFinishReason,
       }
     }
 
@@ -928,9 +1295,10 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
         buildBody: (messages, overrides) => buildGoogleBody(messages, {
           ...(overrides ?? {}),
           reasoning: effectiveReasoning(config, overrides),
-        }),
+        }, model),
         parseStream: parseGoogleLine,
         parseUsage: parseGoogleUsage,
+        parseFinishReason: parseGoogleFinishReason,
       }
     }
 
@@ -949,6 +1317,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
           buildOpenAiCompatibleBody(config, messages, overrides),
         parseStream: parseOpenAiLine,
         parseUsage: parseOpenAiUsage,
+        parseFinishReason: parseOpenAiFinishReason,
       }
     }
 
@@ -975,6 +1344,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
         }),
         parseStream: parseOpenAiLine,
         parseUsage: parseOpenAiUsage,
+        parseFinishReason: parseOpenAiFinishReason,
       }
     }
 
@@ -994,6 +1364,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
         }),
         parseStream: parseAnthropicLine,
         parseUsage: parseAnthropicUsage,
+        parseFinishReason: parseAnthropicFinishReason,
       }
     }
 
@@ -1027,6 +1398,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
         }),
         parseStream: parseOpenAiLine,
         parseUsage: parseOpenAiUsage,
+        parseFinishReason: parseOpenAiFinishReason,
       }
     }
 
@@ -1047,6 +1419,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
           }),
           parseStream: parseAnthropicLine,
           parseUsage: parseAnthropicUsage,
+          parseFinishReason: parseAnthropicFinishReason,
         }
       }
       if (mode === "responses") {
@@ -1060,6 +1433,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
           buildBody: (messages, overrides) => buildResponsesBody(config, messages, overrides),
           parseStream: parseResponsesLine,
           parseUsage: parseResponsesUsage,
+          parseFinishReason: parseResponsesFinishReason,
         }
       }
       // Defense-in-depth: settings-side EndpointField normalizes URLs on
@@ -1095,6 +1469,7 @@ export function getProviderConfig(config: LlmConfig): ProviderConfig {
         },
         parseStream: parseOpenAiLine,
         parseUsage: parseOpenAiUsage,
+        parseFinishReason: parseOpenAiFinishReason,
       }
     }
 

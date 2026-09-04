@@ -6,20 +6,36 @@ import {
   type StreamCallbacks,
 } from "@/lib/llm-client";
 import { useWikiStore } from "@/stores/wiki-store";
-import { resolveAiWorkflowMode, type AiWorkflowMode, type LegacyAiWorkflowMode } from "@/lib/agent/workflow-mode";
+import type { AiWorkflowMode } from "@/lib/agent/workflow-mode";
 import type { AgentActivityEvent, AgentActivityKind } from "@/lib/agent/types";
+import type { LlmRequestCacheTrace } from "@/lib/llm-request-trace";
 import {
   isReasoningDisabled,
   isReasoningOnlyResponseError,
   withReasoningDisabled,
 } from "@/lib/reasoning-retry";
-import { computeWritingContextPackTokenBudget } from "@/lib/context-budget";
+import {
+  charsPerTokenForLanguage,
+  planChapterRequestBudget,
+} from "@/lib/context-budget";
+import {
+  getEffectiveMaxOutputTokens,
+  thinkingMinMaxTokens,
+} from "@/lib/llm-providers";
 import { USER_ABORT_MESSAGE, rethrowIfUserAbort, throwIfAborted } from "@/lib/user-abort";
+import { isThoughtDumpText, stripThoughtDumpFromText } from "@/lib/thought-dump";
 import {
   buildContextPack,
   contextPackToPrompt,
   type ContextPack,
 } from "./context-engine";
+import {
+  collectWritingEntityWebSearch,
+  serializeWritingEntitySearchWorkflowResult,
+  writingEntitySearchSourceLabels,
+  type CollectWritingEntityWebSearchInput,
+  type WritingEntityWebSearchResult,
+} from "./writing-entity-web-search";
 import { resolveDefaultModel, resolveNovelModel } from "./model-resolver";
 import { reviewChapter, type NovelReviewResult } from "./review-adapter";
 import type { TaskRouteResult } from "./task-router";
@@ -32,6 +48,7 @@ import {
   shouldRepairChapterPlanDeviation,
 } from "./chapter-plan-compliance";
 import { buildChapterPlanExecutionSummary } from "./chapter-plan-execution-summary";
+import { capOutlineSourcesToBudget } from "./outline-context-index";
 import {
   contractToTaskBriefText,
   fallbackParseChapterExecutionContract,
@@ -62,10 +79,12 @@ export interface DeepChapterGenerationInput {
   goldenThreeChapter?: GoldenThreeChapterRequest;
   dismantlingReferenceDirective?: string;
   llmConfig: LlmConfig;
-  aiWorkflowMode?: LegacyAiWorkflowMode;
+  aiWorkflowMode?: AiWorkflowMode;
   resumeCheckpoint?: DeepChapterGenerationResumeCheckpoint;
   /** 用户在会话层确认的章节计划，作为写作任务书的权威依据注入 brief 阶段。 */
   planBlueprint?: string;
+  /** 本轮启用的写作 Skill 约束，注入任务书/初稿/返修（稳定缓存前缀之后）。 */
+  skillsPrompt?: string;
 }
 
 export interface DeepChapterGenerationCallbacks {
@@ -74,6 +93,7 @@ export interface DeepChapterGenerationCallbacks {
   onCheckpoint?: (checkpoint: DeepChapterGenerationResumeCheckpoint) => void;
   onWorkflowEvent?: (event: ChapterWorkflowEvent) => void;
   onActivityEvent?: (event: AgentActivityEvent) => void;
+  onRequestTrace?: (trace: LlmRequestCacheTrace) => void;
 }
 
 export interface DeepChapterGenerationResult {
@@ -134,6 +154,9 @@ export interface DeepChapterGenerationDeps {
     signal?: AbortSignal,
     requestOverrides?: RequestOverrides,
   ) => Promise<void>;
+  collectWritingEntityWebSearch?: (
+    input: CollectWritingEntityWebSearchInput,
+  ) => Promise<WritingEntityWebSearchResult>;
 }
 
 const defaultDeps: DeepChapterGenerationDeps = {
@@ -146,10 +169,6 @@ const defaultDeps: DeepChapterGenerationDeps = {
 const REPEAT_CHECK_MIN_CHARS = 600;
 const REPEAT_WINDOW_CHARS = 120;
 const REPEAT_HIT_LIMIT = 3;
-/** chars/token approximation used to convert the token budget to characters
- *  for the outline cap (mirrors context-budget.ts / contextPackToPrompt). */
-const DEEP_CHAPTER_CHARS_PER_TOKEN = 4;
-
 function hasUsableChapterExecutionContract(contract: ChapterExecutionContract | null): contract is ChapterExecutionContract {
   if (!contract) return false;
   const hasSceneChecks = contract.sceneSteps.some((step) =>
@@ -183,24 +202,6 @@ const DEEP_CHAPTER_OUTLINE_MAX_FRAC = 0.7;
  *  some room for memory/settings/search hits. */
 const DEEP_CHAPTER_REST_TOKEN_FLOOR = 2000;
 
-/**
- * Trim the (mandatory) outline to a character cap so it can never overflow the
- * context window on its own. Keeps the head — which carries the overall
- * structure — and drops the tail with an explicit truncation marker so the
- * model knows the outline was cut. Cuts on a line boundary when possible.
- */
-function capOutlineToBudget(outline: string, charCap: number): string {
-  const trimmed = outline.trim();
-  if (charCap <= 0 || trimmed.length <= charCap) return trimmed;
-
-  const marker = "\n\n【大纲过长，已按上下文窗口截断，仅保留前部】";
-  const room = Math.max(0, charCap - marker.length);
-  let head = trimmed.slice(0, room);
-  const lastBreak = head.lastIndexOf("\n");
-  if (lastBreak > room * 0.6) head = head.slice(0, lastBreak);
-  return `${head.trimEnd()}${marker}`;
-}
-
 export function shouldUseDeepChapterGeneration(
   _route: TaskRouteResult | null,
   enabled: boolean,
@@ -216,7 +217,6 @@ export function shouldUseDeepChapterGeneration(
 
 interface ChapterWorkflowProfile {
   mode: AiWorkflowMode;
-  runPreviousChaptersAnalysis: boolean;
   runExecutionContractBuild: boolean;
   runAiReview: boolean;
   runFinalPolish: boolean;
@@ -227,13 +227,12 @@ interface ChapterWorkflowProfile {
 }
 
 function resolveChapterWorkflowProfile(
-  mode: LegacyAiWorkflowMode | undefined,
+  mode: AiWorkflowMode | undefined,
 ): ChapterWorkflowProfile {
-  const resolvedMode = mode == null ? "strict" : resolveAiWorkflowMode(mode);
+  const resolvedMode = mode ?? "strict";
   if (resolvedMode === "fast") {
     return {
       mode: "fast",
-      runPreviousChaptersAnalysis: false,
       runExecutionContractBuild: false,
       runAiReview: false,
       runFinalPolish: false,
@@ -246,7 +245,6 @@ function resolveChapterWorkflowProfile(
   if (resolvedMode === "standard") {
     return {
       mode: "standard",
-      runPreviousChaptersAnalysis: false,
       runExecutionContractBuild: false,
       runAiReview: false,
       runFinalPolish: false,
@@ -258,7 +256,6 @@ function resolveChapterWorkflowProfile(
   }
   return {
     mode: "strict",
-    runPreviousChaptersAnalysis: true,
     runExecutionContractBuild: true,
     runAiReview: true,
     runFinalPolish: true,
@@ -267,6 +264,33 @@ function resolveChapterWorkflowProfile(
     completionTitle: "完成多任务写作循环",
     completionResultPrefix: "多任务写作循环完成",
   };
+}
+
+function workflowModeLabel(profile: ChapterWorkflowProfile): string {
+  if (profile.mode === "fast") return "快速模式";
+  if (profile.mode === "standard") return "标准模式";
+  return "严格模式";
+}
+
+function describeContextPackHandoff(profile: ChapterWorkflowProfile): string {
+  if (profile.runAiReview || profile.runFinalPolish) {
+    return "已形成章节生成约束包，将传入写作任务书、正文初稿、审稿和最终去AI味阶段。";
+  }
+  return "已形成章节生成约束包，将传入写作任务书和正文初稿后直接完成。";
+}
+
+function describeSkippedReviewAndPolish(profile: ChapterWorkflowProfile): string {
+  const skipped = ["AI 审稿", "返修"];
+  if (!profile.runFinalPolish) skipped.push("最终去AI味");
+  return `${workflowModeLabel(profile)}跳过 ${skipped.join("、")}，直接使用阶段3正文初稿。`;
+}
+
+function describeSkippedFinalPolish(profile: ChapterWorkflowProfile): string {
+  return `${workflowModeLabel(profile)}跳过最终去AI味，直接采用阶段3正文作为最终正文。`;
+}
+
+function describeSkippedPostDraftCompletion(profile: ChapterWorkflowProfile): string {
+  return `${workflowModeLabel(profile)}已完成任务书与正文初稿生成，直接采用阶段3正文作为最终正文。`;
 }
 
 interface ChapterWorkflowStepSpec {
@@ -503,7 +527,9 @@ export async function runDeepChapterGeneration(
   if (!executionContract && workflowProfile.runExecutionContractBuild && planBlueprint) {
     try {
       const buildContract = deps.runChapterExecutionContractBuild || runChapterExecutionContractBuild;
-      executionContract = await buildContract(workflowConfig, planBlueprint, signal);
+      executionContract = callbacks.onRequestTrace
+        ? await buildContract(workflowConfig, planBlueprint, signal, callbacks.onRequestTrace)
+        : await buildContract(workflowConfig, planBlueprint, signal);
     } catch (error) {
       rethrowIfUserAbort(error, signal);
       console.warn("[Deep Chapter] 执行清单生成失败，使用本地兜底解析:", error);
@@ -536,10 +562,11 @@ export async function runDeepChapterGeneration(
   // 将在阶段1构建contextPack后再加载skill（需要contextPack用于场景检测）
   let customDeAiSkill: string | null = null;
 
-  // 阶段0：前情分析（仅当章节号>1，且设置开启时；记忆库的近期摘要与上一章结尾仍会注入）
+  // 阶段0：前情分析。快速模式始终跳过；标准/严格模式跟随写作设置。
+  // 记忆库的近期摘要与上一章结尾仍会注入。
   let previousChaptersAnalysis = "";
   if (
-    workflowProfile.runPreviousChaptersAnalysis &&
+    workflowProfile.mode !== "fast" &&
     input.chapterNumber &&
     input.chapterNumber > 1 &&
     !resumeCheckpoint &&
@@ -573,7 +600,7 @@ export async function runDeepChapterGeneration(
   }
   throwIfAborted(signal);
 
-  const contextPack = await safeBuildChapterContextPack(
+  let contextPack = await safeBuildChapterContextPack(
     deps,
     input.projectPath,
     contextRequest,
@@ -581,6 +608,20 @@ export async function runDeepChapterGeneration(
     signal,
   );
   assertNotAborted(signal);
+
+  if (workflowProfile.mode !== "fast" && novelConfig.writingWebSearchEnabled) {
+    contextPack = await maybeInjectWritingEntityWebSearch({
+      input,
+      deps,
+      contextPack,
+      previousChaptersAnalysis,
+      planBlueprint,
+      workflowConfig,
+      callbacks,
+      signal,
+    });
+    assertNotAborted(signal);
+  }
 
   if (!resumeCheckpoint) {
     emitDeepChapterStageStarted(
@@ -640,8 +681,7 @@ export async function runDeepChapterGeneration(
       stageId: "read_context",
       kind: "stage_output",
       title: "阶段产物",
-      content:
-        "已形成章节生成约束包，将传入写作任务书、正文初稿、审稿和最终去AI味阶段。",
+      content: describeContextPackHandoff(workflowProfile),
     });
   }
 
@@ -653,31 +693,59 @@ export async function runDeepChapterGeneration(
   );
   throwIfAborted(signal);
 
-  // 任务书(workflowConfig)、初稿/返修(writingConfig)、去AI味(deAiConfig)复用同一份
-  // outlinePrompt + contextPrompt。这三个环节可能用不同模型、各有独立上下文窗口，
-  // 因此预算取三者窗口的最小值：确保任一环节都不必依赖 llm-client 末级无差别截断
-  // （末级截断按字符砍，会绕过 ContextPack 的字段优先级），并让各环节看到一致的上下文。
-  const sharedContextWindows = [
-    writingConfig.maxContextSize,
-    workflowConfig.maxContextSize,
-    deAiConfig.maxContextSize,
-  ].filter((size): size is number => typeof size === "number" && size > 0);
-  const sharedContextWindow = sharedContextWindows.length > 0
-    ? Math.min(...sharedContextWindows)
-    : input.llmConfig.maxContextSize;
-
-  // 大纲与其余上下文共用同一窗口预算：按单章目标字数×2预留输出，再分配资料包。
-  const totalContextTokenBudget = computeWritingContextPackTokenBudget({
-    maxContextSize: sharedContextWindow,
-    contextTokenBudget: novelConfig.contextTokenBudget,
+  // 任务书(workflowConfig)、初稿/返修(writingConfig)、去AI味(deAiConfig)可能
+  // 使用不同模型。每个阶段的输出预算必须按实际调用模型的窗口与输出上限计算；
+  // 否则一个小窗口的辅助模型会错误压缩大窗口工作流模型的任务书输出。
+  const chapterAnalysisBudget = planChapterRequestBudget({
+    maxContextSize: workflowConfig.maxContextSize,
     chapterTargetChars: novelConfig.chapterTargetChars,
+    stage: "analysis",
+    maxOutputTokens: getEffectiveMaxOutputTokens(workflowConfig),
+    thinkingFloorTokens: thinkingMinMaxTokens(
+      workflowConfig.reasoning ?? { mode: "auto" },
+    ),
   });
-  const totalContextCharBudget =
-    totalContextTokenBudget * DEEP_CHAPTER_CHARS_PER_TOKEN;
+  const chapterGenerationBudget = planChapterRequestBudget({
+    maxContextSize: writingConfig.maxContextSize,
+    chapterTargetChars: novelConfig.chapterTargetChars,
+    stage: "generation",
+    maxOutputTokens: getEffectiveMaxOutputTokens(writingConfig),
+    thinkingFloorTokens: thinkingMinMaxTokens(
+      writingConfig.reasoning ?? { mode: "auto" },
+    ),
+  });
+  const chapterDeAiBudget = planChapterRequestBudget({
+    maxContextSize: deAiConfig.maxContextSize,
+    chapterTargetChars: novelConfig.chapterTargetChars,
+    stage: "generation",
+    maxOutputTokens: getEffectiveMaxOutputTokens(deAiConfig),
+    thinkingFloorTokens: thinkingMinMaxTokens(
+      deAiConfig.reasoning ?? { mode: "auto" },
+    ),
+  });
+  // 三个阶段仍复用同一份 outlinePrompt + contextPrompt。共享输入取各阶段
+  // 实际可用上下文预算的最小值，确保任一模型都无需依赖 llm-client 末级截断。
+  const totalContextTokenBudget = Math.min(
+    chapterAnalysisBudget.contextTokenBudget,
+    chapterGenerationBudget.contextTokenBudget,
+    chapterDeAiBudget.contextTokenBudget,
+  );
+  const analysisRequestOverrides: RequestOverrides = {
+    max_tokens: chapterAnalysisBudget.outputTokens,
+  };
+  const generationRequestOverrides: RequestOverrides = {
+    max_tokens: chapterGenerationBudget.outputTokens,
+  };
+  const deAiRequestOverrides: RequestOverrides = {
+    max_tokens: chapterDeAiBudget.outputTokens,
+  };
+  // Same density as the token estimator / trimContextPack (CJK 1, English 4).
+  const charsPerToken = charsPerTokenForLanguage();
+  const totalContextCharBudget = totalContextTokenBudget * charsPerToken;
   const outlineCharCap = Math.floor(
     totalContextCharBudget * DEEP_CHAPTER_OUTLINE_MAX_FRAC,
   );
-  const outlineText = capOutlineToBudget(
+  const outlineText = capOutlineSourcesToBudget(
     contextPack.outline ?? "",
     outlineCharCap,
   );
@@ -705,7 +773,7 @@ export async function runDeepChapterGeneration(
   const restContextTokenBudget = Math.max(
     DEEP_CHAPTER_REST_TOKEN_FLOOR,
     totalContextTokenBudget -
-      Math.ceil(outlineText.length / DEEP_CHAPTER_CHARS_PER_TOKEN),
+      Math.ceil(outlineText.length / charsPerToken),
   );
   const contextPrompt = [
     previousChaptersAnalysis
@@ -784,6 +852,7 @@ export async function runDeepChapterGeneration(
                 lengthSpec,
                 planExecutionSummary,
                 executionContractText,
+                input.skillsPrompt,
               ),
             },
           ],
@@ -793,8 +862,9 @@ export async function runDeepChapterGeneration(
             callbacks.onThinking?.(
               formatStageThinking("阶段2：写作任务书", partial),
             ),
-          undefined,
+          analysisRequestOverrides,
           cachePrefix,
+          callbacks.onRequestTrace,
         ),
       (value) => `写作任务书完成，约 ${countChapterChars(value)} 字。`,
       (value) => ({ chars: countChapterChars(value) }),
@@ -858,6 +928,7 @@ export async function runDeepChapterGeneration(
                 input.chapterNumber,
                 input.goldenThreeChapter,
                 lengthSpec,
+                input.skillsPrompt,
               ),
             },
           ],
@@ -867,10 +938,16 @@ export async function runDeepChapterGeneration(
             callbacks.onThinking?.(
               formatStageThinking("阶段3：正文初稿", partial),
             ),
-          undefined,
+          generationRequestOverrides,
           cachePrefix,
+          callbacks.onRequestTrace,
         ),
-      (value) => `正文初稿完成，约 ${countChapterChars(value)} 字。`,
+      (value) => {
+        const chars = countChapterChars(value);
+        return chars < lengthSpec.minChars
+          ? `正文初稿仅约 ${chars} 字，低于最低完成线 ${lengthSpec.minChars} 字，进入扩写补足。`
+          : `正文初稿完成，约 ${chars} 字。`;
+      },
       (value) => ({ chars: countChapterChars(value) }),
     );
     assertNotAborted(signal);
@@ -883,8 +960,8 @@ export async function runDeepChapterGeneration(
           detail: "初稿低于本章目标字数，补足场景和人物行动。",
           params: workflowBaseParams,
         },
-        () =>
-          collectModelText(
+        async () => {
+          const expanded = await collectModelText(
             writingConfig,
             [
               {
@@ -907,9 +984,18 @@ export async function runDeepChapterGeneration(
               callbacks.onThinking?.(
                 formatStageThinking("阶段3：正文扩写补足", partial),
               ),
-            undefined,
+            generationRequestOverrides,
             cachePrefix,
-          ),
+            callbacks.onRequestTrace,
+          );
+          const expandedChars = countChapterChars(expanded);
+          if (expandedChars < lengthSpec.minChars) {
+            throw new Error(
+              `章节正文生成失败：扩写后仅约 ${expandedChars} 字，低于最低完成线 ${lengthSpec.minChars} 字。`,
+            );
+          }
+          return expanded;
+        },
         (value) => `正文扩写补足完成，约 ${countChapterChars(value)} 字。`,
         (value) => ({ chars: countChapterChars(value) }),
       );
@@ -991,9 +1077,8 @@ export async function runDeepChapterGeneration(
     "校验与修正",
     "检查正文完整性、剧情连续性、人物一致性和阻断问题。",
   );
-  const shouldRunAiReview =
-    workflowProfile.runAiReview &&
-    (workflowProfile.mode === "strict" || novelConfig.deepChapterReview);
+  // 审稿由工作流模式决定：严格模式始终审稿，快速/标准模式跳过。
+  const shouldRunAiReview = workflowProfile.runAiReview;
   if (!hasCheckpointReview(resumeCheckpoint)) {
     if (!shouldRunAiReview) {
       completeChapterWorkflowStep(
@@ -1004,17 +1089,13 @@ export async function runDeepChapterGeneration(
           detail: "根据当前模式决定是否执行 AI 审稿。",
           params: workflowBaseParams,
         },
-        workflowProfile.mode === "fast"
-          ? "快速模式跳过 AI 审稿、返修和最终去AI味，直接使用阶段3正文初稿。"
-          : "标准模式跳过 AI 审稿与自动返修，初稿将进入阶段6简单审查与去AI味。",
+        describeSkippedReviewAndPolish(workflowProfile),
         { skipped: true },
       );
       callbacks.onThinking?.(
         formatStageThinking(
           "阶段4-5：已跳过审稿与返修",
-          workflowProfile.mode === "fast"
-            ? "快速模式跳过 AI 审稿、返修和最终去AI味，直接使用阶段3正文初稿。"
-            : "标准模式跳过 AI 审稿与自动返修，初稿将进入阶段6简单审查与去AI味。",
+          describeSkippedReviewAndPolish(workflowProfile),
         ),
       );
       emitDeepChapterActivity(callbacks, {
@@ -1022,10 +1103,7 @@ export async function runDeepChapterGeneration(
         stageId: "validate_revision",
         kind: "analysis",
         title: "审稿分析",
-        content:
-          workflowProfile.mode === "fast"
-            ? "快速模式跳过 AI 审稿、返修和最终去AI味，直接使用阶段3正文初稿。"
-            : "标准模式跳过 AI 审稿与自动返修，初稿将进入阶段6简单审查与去AI味。",
+        content: describeSkippedReviewAndPolish(workflowProfile),
       });
     } else {
       const reviewWorkflowStep: ChapterWorkflowStepSpec = {
@@ -1054,6 +1132,7 @@ export async function runDeepChapterGeneration(
                 contextPack,
                 planBlueprint: planExecutionSummary,
                 throwOnFailure: true,
+                onRequestTrace: callbacks.onRequestTrace,
               },
               signal,
             )
@@ -1066,6 +1145,7 @@ export async function runDeepChapterGeneration(
                 contextPack,
                 planBlueprint: planExecutionSummary,
                 throwOnFailure: true,
+                onRequestTrace: callbacks.onRequestTrace,
               },
             );
       } catch (err) {
@@ -1196,6 +1276,7 @@ export async function runDeepChapterGeneration(
                 input.userRequest,
                 input.chapterNumber,
                 input.goldenThreeChapter,
+                input.skillsPrompt,
               ),
             },
           ],
@@ -1205,8 +1286,9 @@ export async function runDeepChapterGeneration(
             callbacks.onThinking?.(
               formatStageThinking("阶段5：自动返修", partial),
             ),
-          undefined,
+          generationRequestOverrides,
           cachePrefix,
+          callbacks.onRequestTrace,
         ),
       (value) =>
         `检测到 ${blockingIssues.length} 个阻断问题，已自动返修一次。返修后正文约 ${countChapterChars(value)} 字。`,
@@ -1248,9 +1330,7 @@ export async function runDeepChapterGeneration(
   });
 
   // 阶段5.5：返修后复审（只在发生了返修时执行，只审查角色一致性维度，降低token消耗，不再自动返修避免循环）
-  const shouldRunPostRevisionReview =
-    workflowProfile.runPostRevisionReview &&
-    (workflowProfile.mode === "strict" || novelConfig.deepChapterReview);
+  const shouldRunPostRevisionReview = workflowProfile.runPostRevisionReview;
   if (revised && shouldRunPostRevisionReview) {
     const postRevisionWorkflowStep: ChapterWorkflowStepSpec = {
       name: "chapter_post_revision_review",
@@ -1276,6 +1356,7 @@ export async function runDeepChapterGeneration(
               contextPack,
               characterOnly: true,
               throwOnFailure: true,
+              onRequestTrace: callbacks.onRequestTrace,
             },
             signal,
           )
@@ -1288,6 +1369,7 @@ export async function runDeepChapterGeneration(
               contextPack,
               characterOnly: true,
               throwOnFailure: true,
+              onRequestTrace: callbacks.onRequestTrace,
             },
           );
       const postBlockingIssues = (postRevisionResults || []).filter(
@@ -1340,8 +1422,17 @@ export async function runDeepChapterGeneration(
     detail: "做最后一遍简单审查，减少复读、机械套话和 AI 味。",
     params: workflowBaseParams,
   };
-  let finalContent = workflowProfile.runFinalPolish
-    ? await runChapterWorkflowStep(
+  let polishFailureMessage = "";
+  let finalContent = currentContent;
+  if (workflowProfile.runFinalPolish) {
+    emitDeepChapterStageStarted(
+      callbacks,
+      "final_polish",
+      "去AI味",
+      "正在做最后一遍简单审查，去除复读、机械套话和 AI 味。",
+    );
+    try {
+      finalContent = await runChapterWorkflowStep(
         callbacks,
         finalPolishWorkflowStep,
         () =>
@@ -1358,30 +1449,54 @@ export async function runDeepChapterGeneration(
             signal,
             customDeAiSkill || undefined,
             cachePrefix,
+            deAiRequestOverrides,
           ),
         (value) =>
           `简单审查与去AI味完成，最终正文约 ${countChapterChars(value)} 字。`,
         (value) => ({ chars: countChapterChars(value) }),
-      )
-    : currentContent;
-  if (!workflowProfile.runFinalPolish) {
+      );
+      emitDeepChapterActivity(callbacks, {
+        id: `deep_chapter:final_polish:output:${Date.now()}`,
+        stageId: "final_polish",
+        kind: "stage_output",
+        title: "去AI味",
+        content: `简单审查与去AI味完成，最终正文约 ${countChapterChars(finalContent)} 字。`,
+      });
+    } catch (err) {
+      rethrowIfUserAbort(err, signal);
+      polishFailureMessage = `简单审查与去AI味失败：${getErrorMessage(err)}。已保留去AI味前的正文。`;
+      finalContent = currentContent;
+      callbacks.onThinking?.(
+        formatStageThinking("阶段6：简单审查与去AI味", polishFailureMessage),
+      );
+      emitDeepChapterActivity(callbacks, {
+        id: `deep_chapter:final_polish:error:${Date.now()}`,
+        stageId: "final_polish",
+        kind: "analysis",
+        title: "去AI味失败",
+        content: polishFailureMessage,
+      });
+    }
+  } else {
     completeChapterWorkflowStep(
       callbacks,
       finalPolishWorkflowStep,
-      "快速模式跳过最终去AI味，直接采用阶段3正文作为最终正文。",
+      describeSkippedFinalPolish(workflowProfile),
       { skipped: true, chars: countChapterChars(finalContent) },
     );
   }
   callbacks.onThinking?.(
     formatStageThinking(
       "阶段7：完成",
-      workflowProfile.runFinalPolish
-        ? reviewFailureMessage
-          ? "AI 审稿失败；已保留正文并完成最后一遍简单审查与去AI味，请在保存前手动复核。"
-          : revised
-          ? "采用返修并完成简单审查、去AI味后的正文作为最终正文。"
-          : "未发现阻断问题，已完成最后一遍简单审查与去AI味。"
-        : "快速模式已完成任务书与正文初稿生成，直接采用阶段3正文作为最终正文。",
+      polishFailureMessage
+        ? "简单审查与去AI味失败，已保留去AI味前的正文作为最终正文。"
+        : workflowProfile.runFinalPolish
+          ? reviewFailureMessage
+            ? "AI 审稿失败；已保留正文并完成最后一遍简单审查与去AI味，请在保存前手动复核。"
+            : revised
+              ? "采用返修并完成简单审查、去AI味后的正文作为最终正文。"
+              : "未发现阻断问题，已完成最后一遍简单审查与去AI味。"
+          : describeSkippedPostDraftCompletion(workflowProfile),
     ),
   );
   emitDeepChapterActivity(callbacks, {
@@ -1404,7 +1519,9 @@ export async function runDeepChapterGeneration(
           detail: "按场景验收标准逐项检查最终正文。",
           params: workflowBaseParams,
         },
-        () => runReport(workflowConfig, executionContract!, finalContent, signal),
+        () => callbacks.onRequestTrace
+          ? runReport(workflowConfig, executionContract!, finalContent, signal, callbacks.onRequestTrace)
+          : runReport(workflowConfig, executionContract!, finalContent, signal),
         (value) => executionReportToToolSummary(value),
         (value) => ({
           status: value.status,
@@ -1431,13 +1548,22 @@ export async function runDeepChapterGeneration(
         startChapterWorkflowStep(callbacks, repairStep);
         let repairedContent = "";
         try {
-          repairedContent = await runRepair(
-            writingConfig,
-            contractToTaskBriefText(executionContract!),
-            finalContent,
-            repairItems.join("\n"),
-            signal,
-          );
+          repairedContent = callbacks.onRequestTrace
+            ? await runRepair(
+                writingConfig,
+                contractToTaskBriefText(executionContract!),
+                finalContent,
+                repairItems.join("\n"),
+                signal,
+                callbacks.onRequestTrace,
+              )
+            : await runRepair(
+                writingConfig,
+                contractToTaskBriefText(executionContract!),
+                finalContent,
+                repairItems.join("\n"),
+                signal,
+              );
         } catch (error) {
           errorChapterWorkflowStep(callbacks, repairStep, error);
           throw error;
@@ -1457,7 +1583,9 @@ export async function runDeepChapterGeneration(
                 detail: "返修后再次检查执行清单失败项是否消除。",
                 params: workflowBaseParams,
               },
-              () => runReport(workflowConfig, executionContract!, repairedCandidate, signal),
+              () => callbacks.onRequestTrace
+                ? runReport(workflowConfig, executionContract!, repairedCandidate, signal, callbacks.onRequestTrace)
+                : runReport(workflowConfig, executionContract!, repairedCandidate, signal),
               (value) => executionReportToToolSummary(value),
               (value) => ({
                 status: value.status,
@@ -1525,7 +1653,9 @@ export async function runDeepChapterGeneration(
       planCompliance = await runChapterWorkflowStep(
         callbacks,
         complianceStep,
-        () => runCompliance(workflowConfig, planExecutionSummary, finalContent, signal),
+        () => callbacks.onRequestTrace
+          ? runCompliance(workflowConfig, planExecutionSummary, finalContent, signal, callbacks.onRequestTrace)
+          : runCompliance(workflowConfig, planExecutionSummary, finalContent, signal),
         (value) => value ? "计划履约度检查完成。" : "计划履约度检查完成，未返回具体结果。",
         (value) => ({ hasComplianceResult: Boolean(value?.trim()) }),
       );
@@ -1557,13 +1687,22 @@ export async function runDeepChapterGeneration(
           const complianceBeforeRepair = planCompliance;
           let repairedContent = "";
           try {
-            repairedContent = await runRepair(
-              writingConfig,
-              planExecutionSummary,
-              finalContent,
-              complianceBeforeRepair,
-              signal,
-            );
+            repairedContent = callbacks.onRequestTrace
+              ? await runRepair(
+                  writingConfig,
+                  planExecutionSummary,
+                  finalContent,
+                  complianceBeforeRepair,
+                  signal,
+                  callbacks.onRequestTrace,
+                )
+              : await runRepair(
+                  writingConfig,
+                  planExecutionSummary,
+                  finalContent,
+                  complianceBeforeRepair,
+                  signal,
+                );
           } catch (error) {
             errorChapterWorkflowStep(callbacks, repairStep, error);
             throw error;
@@ -1583,12 +1722,20 @@ export async function runDeepChapterGeneration(
               recheckResult = await runChapterWorkflowStep(
                 callbacks,
                 recheckStep,
-                () => runCompliance(
-                  workflowConfig,
-                  planExecutionSummary,
-                  repairedCandidate,
-                  signal,
-                ),
+                () => callbacks.onRequestTrace
+                  ? runCompliance(
+                      workflowConfig,
+                      planExecutionSummary,
+                      repairedCandidate,
+                      signal,
+                      callbacks.onRequestTrace,
+                    )
+                  : runCompliance(
+                      workflowConfig,
+                      planExecutionSummary,
+                      repairedCandidate,
+                      signal,
+                    ),
                 (value) => value ? "计划返修复检完成。" : "计划返修复检未返回具体结果。",
                 (value) => ({ hasComplianceResult: Boolean(value?.trim()) }),
               );
@@ -1706,6 +1853,7 @@ async function finalPolishChapter(
   signal?: AbortSignal,
   customDeAiSkill?: string,
   cachePrefix?: string,
+  requestOverrides?: RequestOverrides,
 ): Promise<string> {
   assertNotAborted(signal);
   callbacks.onThinking?.(
@@ -1737,8 +1885,9 @@ async function finalPolishChapter(
       callbacks.onThinking?.(
         formatStageThinking("阶段6：简单审查与去AI味", partial),
       ),
-    undefined,
+    requestOverrides,
     cachePrefix,
+    callbacks.onRequestTrace,
   );
   assertNotAborted(signal);
   return polished.trim() ? polished : currentContent;
@@ -1794,6 +1943,7 @@ async function collectModelText(
   onUpdate?: (content: string) => void,
   requestOverrides?: RequestOverrides,
   cachePrefix?: string,
+  onRequestTrace?: StreamCallbacks["onRequestTrace"],
 ): Promise<string> {
   let content = "";
   let reasoningBuffer = "";
@@ -1819,13 +1969,14 @@ async function collectModelText(
       const loopStart = findRepeatedTailStart(content);
       if (loopStart !== null) {
         content = content.slice(0, loopStart).trimEnd();
+        const visible = stripThoughtDumpFromText(content) || content;
         onUpdate?.(
-          `${content}\n\n（已检测到模型重复输出，已自动停止重复内容。）`,
+          `${visible}\n\n（已检测到模型重复输出，已自动停止重复内容。）`,
         );
         stopStream("检测到模型重复输出，已自动停止重复内容。");
         return;
       }
-      onUpdate?.(content);
+      onUpdate?.(stripThoughtDumpFromText(content) || content);
     },
     onReasoningToken: (token) => {
       if (signal?.aborted) {
@@ -1842,6 +1993,7 @@ async function collectModelText(
     onError: (error) => {
       streamError = error;
     },
+    onRequestTrace,
   };
 
   const streamOnce = async (effectiveOverrides?: RequestOverrides) => {
@@ -1858,10 +2010,16 @@ async function collectModelText(
 
   await streamOnce(requestOverrides);
 
+  const hasThoughtDumpOnly =
+    !streamError &&
+    !stripThoughtDumpFromText(content).trim() &&
+    (Boolean(reasoningBuffer.trim()) || isThoughtDumpText(content));
   if (
-    streamError &&
-    isReasoningOnlyResponseError(streamError) &&
-    !isReasoningDisabled(config, requestOverrides)
+    !isReasoningDisabled(config, requestOverrides) &&
+    (
+      (streamError && isReasoningOnlyResponseError(streamError)) ||
+      hasThoughtDumpOnly
+    )
   ) {
     content = "";
     reasoningBuffer = "";
@@ -1872,10 +2030,11 @@ async function collectModelText(
   if (signal?.aborted) throw new Error(USER_ABORT_MESSAGE);
   if (streamError && !(cutoffReason && isRequestCancelledError(streamError)))
     throw streamError;
+  const visible = stripThoughtDumpFromText(content).trim();
   if (cutoffReason) {
-    onUpdate?.(`${content.trim()}\n\n（${cutoffReason}）`);
+    onUpdate?.(`${visible || content.trim()}\n\n（${cutoffReason}）`);
   }
-  return content.trim();
+  return visible;
 }
 
 function countChapterChars(content: string): number {
@@ -2220,6 +2379,98 @@ function resolveGoldenThreeThinkingHints(
   ];
 }
 
+async function maybeInjectWritingEntityWebSearch(args: {
+  input: DeepChapterGenerationInput;
+  deps: DeepChapterGenerationDeps;
+  contextPack: ContextPack;
+  previousChaptersAnalysis: string;
+  planBlueprint?: string;
+  workflowConfig: LlmConfig;
+  callbacks: DeepChapterGenerationCallbacks;
+  signal?: AbortSignal;
+}): Promise<ContextPack> {
+  const collect = args.deps.collectWritingEntityWebSearch ?? collectWritingEntityWebSearch;
+  const stepSpec: ChapterWorkflowStepSpec = {
+    name: "web_search",
+    title: "联网搜索",
+  };
+  let searchStarted = false;
+  const startVisibleSearch = (query: string) => {
+    if (searchStarted) return;
+    searchStarted = true;
+    startChapterWorkflowStep(args.callbacks, {
+      ...stepSpec,
+      params: { query, title: "联网搜索" },
+    });
+  };
+  try {
+    args.callbacks.onThinking?.(
+      formatStageThinking("联网搜索", "正在核对本库实体，必要时联网补搜..."),
+    );
+    const result = await collect({
+      projectPath: args.input.projectPath,
+      userRequest: args.input.userRequest,
+      outline: args.contextPack.entitySearchOutline,
+      planBlueprint: args.planBlueprint,
+      contextPack: args.contextPack,
+      chapterNumber: args.input.chapterNumber,
+      previousChaptersAnalysis: args.previousChaptersAnalysis,
+      streamChat: args.deps.streamChat,
+      llmConfig: args.workflowConfig,
+      searchApiConfig: useWikiStore.getState().searchApiConfig,
+      signal: args.signal,
+      onRequestTrace: args.callbacks.onRequestTrace,
+      onSearchStart: (queries) => {
+        startVisibleSearch(queries.join("、"));
+      },
+    });
+    emitWritingEntityWebSearchWorkflow(args.callbacks, stepSpec, result, startVisibleSearch);
+    if (!result.markdown.trim()) return args.contextPack;
+    return {
+      ...args.contextPack,
+      searchResults: [args.contextPack.searchResults?.trim(), result.markdown.trim()]
+        .filter(Boolean)
+        .join("\n\n"),
+    };
+  } catch (error) {
+    rethrowIfUserAbort(error, args.signal);
+    if (searchStarted) {
+      errorChapterWorkflowStep(args.callbacks, stepSpec, error);
+    }
+    console.error("[deep-chapter-generation] 实体联网补搜失败:", error);
+    return args.contextPack;
+  }
+}
+
+function emitWritingEntityWebSearchWorkflow(
+  callbacks: DeepChapterGenerationCallbacks,
+  spec: ChapterWorkflowStepSpec,
+  result: WritingEntityWebSearchResult,
+  startVisibleSearch: (query: string) => void,
+): void {
+  const query = result.searchedNames.join("、");
+  const notes = result.notes.filter((note) => note !== "未配置外部搜索");
+  const hasVisibleSearch = Boolean(
+    query || result.markdown.trim() || notes.length > 0 || (result.items?.length ?? 0) > 0,
+  );
+  if (!hasVisibleSearch) return;
+
+  startVisibleSearch(query);
+  const sources = writingEntitySearchSourceLabels(result.items);
+  const params = {
+    query,
+    title: "联网搜索",
+    ...(sources.length > 0 ? { sources } : {}),
+  };
+  const output = serializeWritingEntitySearchWorkflowResult(result);
+  const failed = result.searchedNames.length === 0 && notes.length > 0;
+  if (failed) {
+    errorChapterWorkflowStep(callbacks, { ...spec, params }, output || notes.join("\n"));
+    return;
+  }
+  completeChapterWorkflowStep(callbacks, spec, output, params);
+}
+
 async function safeBuildChapterContextPack(
   deps: DeepChapterGenerationDeps,
   projectPath: string,
@@ -2244,6 +2495,7 @@ async function safeBuildChapterContextPack(
       characterStates: "",
       soulDoc: "",
       characterAuras: "",
+      storyFrameworkBinding: "",
       cognitionStates: "",
       foreshadowingStates: "",
       timeline: "",

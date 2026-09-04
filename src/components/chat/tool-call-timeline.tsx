@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react"
 import { BookOpen, ChevronDown, ChevronRight, Loader2, CheckCircle2, Pencil, XCircle, Zap, Cpu, Minimize2, Maximize2, AlertTriangle, Search, Filter } from "lucide-react"
 import type { AgentRunRecord } from "@/lib/agent/types"
+import { getWorkflowToolResultDisplay } from "@/lib/agent/workflow-trace"
 import { cn } from "@/lib/utils"
 
-export type ToolCallRecord = AgentRunRecord["toolCalls"][number]
+type ToolCallRecord = AgentRunRecord["toolCalls"][number]
 
 interface ToolCallTimelineProps {
   toolCalls: ToolCallRecord[] | undefined
@@ -24,6 +25,8 @@ const READ_TOOLS = new Set([
   "list_outlines",
   "list_memories",
   "list_deductions",
+  "web_search",
+  "read_web_page",
 ])
 
 const WRITE_TOOLS = new Set([
@@ -78,6 +81,18 @@ export function getToolCallDescription(name: string, params: Record<string, unkn
       return `读取大纲会话「${params.conversationId}」`
     case "search_chapters":
       return `搜索章节关键词「${params.keyword}」`
+    case "web_search": {
+      const query = params.query || params.keyword
+      return query ? `联网搜索「${query}」` : "联网搜索"
+    }
+    case "read_web_page": {
+      const url = params.url || params.href
+      return url ? `读取网页「${url}」` : "读取网页"
+    }
+    case "summarize_search_results": {
+      const query = params.query
+      return query ? `整理「${query}」的搜索摘要` : "整理搜索结果摘要"
+    }
     case "list_chapters":
       return "列出所有章节"
     case "list_outlines":
@@ -314,7 +329,7 @@ function TimelineItem({
                   </div>
                 </div>
               )}
-              {call.result}
+              {getWorkflowToolResultDisplay(call.result)}
               {needsApproval && isWriteTool && onConfirmSave && onReject && (
                 <div className="mt-2 flex gap-2 border-t border-amber-200/60 pt-2 dark:border-amber-900/30">
                   <button

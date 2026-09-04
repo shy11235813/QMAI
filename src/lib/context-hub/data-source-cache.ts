@@ -4,16 +4,21 @@ import type {
   DataSourceLoadAdapter,
 } from "@/lib/novel/context-data-source"
 import { getDataSourceKinds } from "./source-paths"
+import { sha256Text } from "./fingerprint"
 import {
   CONTEXT_CACHE_SCHEMA_VERSION,
   type CachedArtifact,
+  type ContextCacheScope,
   type ContextCacheItemTrace,
   type ContextSourceKind,
+  type ContextSourceTraceStatus,
+  type DependencyStamp,
 } from "./types"
 
 interface DataSourceCacheRegistry {
   refresh(): Promise<unknown>
-  getDependencies(kinds?: ContextSourceKind[]): Record<string, number>
+  getDependencyStamp(kinds?: ContextSourceKind[]): Promise<DependencyStamp>
+  getDependencyPreview(kinds?: ContextSourceKind[], limit?: number): string[]
 }
 
 interface DataSourceCacheStorage {
@@ -21,24 +26,27 @@ interface DataSourceCacheStorage {
   writeArtifact<T>(key: string, artifact: CachedArtifact<T>): Promise<void>
 }
 
-export interface DataSourceCacheAdapterOptions {
+interface DataSourceCacheAdapterOptions {
   registry: DataSourceCacheRegistry
   storage: DataSourceCacheStorage
   forceRefresh?: boolean
 }
 
-export interface DataSourceCacheStats {
-  hits: number
-  refreshed: number
-  failures: number
+interface DataSourceCacheStats {
+  cacheHits: number
+  reloaded: number
+  empty: number
+  fallbackUsed: number
+  readFailed: number
+  writeFailed: number
 }
 
 const STATIC_SOURCES = new Set([
   "canonRules",
   "writingStyle",
   "soulDoc",
-  "characterAuras",
   "storyFrameworkBinding",
+  "relatedSettings",
 ])
 
 const CHAPTER_SCOPED_SOURCES = new Set([
@@ -54,8 +62,17 @@ const CHAPTER_SCOPED_SOURCES = new Set([
   "fallbackTimeline",
   "revisionFeedback",
   "cognitionText",
-  "sectionBriefing",
+  "retrieval",
 ])
+
+// Bump only the affected data source when its extraction semantics change.
+// This prevents a previously cached wrong-chapter outline from surviving the fix.
+const SOURCE_CACHE_VERSIONS: Partial<Record<string, number>> = {
+  outline: 2,
+  chapterOutline: 3,
+  volumeContext: 2,
+  sectionBriefing: 2,
+}
 
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize)
@@ -67,32 +84,25 @@ function canonicalize(value: unknown): unknown {
   )
 }
 
-function hashText(value: string): string {
-  let hash = 0x811c9dc5
-  for (let index = 0; index < value.length; index += 1) {
-    hash ^= value.charCodeAt(index)
-    hash = Math.imul(hash, 0x01000193)
-  }
-  return (hash >>> 0).toString(16).padStart(8, "0")
-}
-
-function sourceRequestKey(sourceName: string, context: ContextLoadContext): string {
+async function sourceRequestKey(sourceName: string, context: ContextLoadContext): Promise<string> {
   const scope = STATIC_SOURCES.has(sourceName)
     ? {}
     : CHAPTER_SCOPED_SOURCES.has(sourceName)
       ? { chapterNumber: context.chapterNumber ?? null, config: context.config }
       : { task: context.task, chapterNumber: context.chapterNumber ?? null, config: context.config }
-  return `data-source:${sourceName}:${hashText(JSON.stringify(canonicalize(scope)))}`
+  const version = SOURCE_CACHE_VERSIONS[sourceName]
+  const versionSuffix = version ? `:v${version}` : ""
+  return `data-source:${sourceName}${versionSuffix}:${await sha256Text(JSON.stringify(canonicalize(scope)))}`
 }
 
-function dependenciesMatch(
-  cached: Record<string, number>,
-  current: Record<string, number>,
-): boolean {
-  const cachedEntries = Object.entries(cached)
-  const currentEntries = Object.entries(current)
-  return cachedEntries.length === currentEntries.length
-    && cachedEntries.every(([path, revision]) => current[path] === revision)
+function dependencyStampsMatch(cached: DependencyStamp, current: DependencyStamp): boolean {
+  return cached.fingerprint === current.fingerprint
+}
+
+function cacheScopeFor(sourceName: string): ContextCacheScope {
+  if (STATIC_SOURCES.has(sourceName)) return "static"
+  if (CHAPTER_SCOPED_SOURCES.has(sourceName)) return "chapter"
+  return "task"
 }
 
 function hasCacheableValue(value: unknown): boolean {
@@ -104,7 +114,14 @@ function hasCacheableValue(value: unknown): boolean {
 
 export class DataSourceCacheAdapter implements DataSourceLoadAdapter {
   private readonly pending = new Map<string, Promise<unknown>>()
-  private readonly stats: DataSourceCacheStats = { hits: 0, refreshed: 0, failures: 0 }
+  private readonly stats: DataSourceCacheStats = {
+    cacheHits: 0,
+    reloaded: 0,
+    empty: 0,
+    fallbackUsed: 0,
+    readFailed: 0,
+    writeFailed: 0,
+  }
   private readonly traceItems: ContextCacheItemTrace[] = []
 
   constructor(private readonly options: DataSourceCacheAdapterOptions) {}
@@ -115,15 +132,38 @@ export class DataSourceCacheAdapter implements DataSourceLoadAdapter {
     directLoad: () => Promise<T>,
   ): Promise<T> {
     await this.options.registry.refresh()
-    const dependencies = this.options.registry.getDependencies(getDataSourceKinds(source.name))
-    const key = sourceRequestKey(source.name, context)
+    const kinds = getDataSourceKinds(source.name)
+    const dependencyStamp = await this.options.registry.getDependencyStamp(kinds)
+    const dependencyPaths = this.options.registry.getDependencyPreview(kinds, 20)
+    const key = await sourceRequestKey(source.name, context)
     const pending = this.pending.get(key)
     if (pending) return pending as Promise<T>
 
-    const operation = this.loadInternal(key, source.name, dependencies, directLoad)
+    const operation = this.loadInternal(
+      key,
+      source.name,
+      dependencyStamp,
+      dependencyPaths,
+      directLoad,
+    )
       .finally(() => this.pending.delete(key))
     this.pending.set(key, operation)
     return operation
+  }
+
+  /**
+   * Registry calls this when source.load throws. If fallback later succeeds,
+   * recordFallbackUsed replaces the primary list status with fallback_used while
+   * keeping both counters.
+   */
+  recordReadFailed(sourceName: string, dependencyStamp?: DependencyStamp): void {
+    this.upsertSyntheticTrace(sourceName, "read_failed", dependencyStamp)
+    this.stats.readFailed += 1
+  }
+
+  recordFallbackUsed(sourceName: string, dependencyStamp?: DependencyStamp): void {
+    this.upsertSyntheticTrace(sourceName, "fallback_used", dependencyStamp)
+    this.stats.fallbackUsed += 1
   }
 
   getStats(): DataSourceCacheStats {
@@ -133,47 +173,91 @@ export class DataSourceCacheAdapter implements DataSourceLoadAdapter {
   getTraceItems(): ContextCacheItemTrace[] {
     return this.traceItems.map((item) => ({
       ...item,
+      dependencyStamp: { ...item.dependencyStamp, kinds: [...item.dependencyStamp.kinds] },
       dependencyPaths: [...item.dependencyPaths],
     }))
+  }
+
+  private upsertTrace(item: ContextCacheItemTrace): void {
+    const existingIndex = this.traceItems.findIndex((entry) => entry.key === item.key)
+    if (existingIndex >= 0) {
+      this.traceItems[existingIndex] = item
+      return
+    }
+    this.traceItems.push(item)
+  }
+
+  private upsertSyntheticTrace(
+    sourceName: string,
+    status: ContextSourceTraceStatus,
+    dependencyStamp?: DependencyStamp,
+  ): void {
+    const kinds = getDataSourceKinds(sourceName)
+    const stamp = dependencyStamp ?? { fingerprint: "", sourceCount: 0, kinds }
+    const paths = this.options.registry.getDependencyPreview(kinds, 20)
+    this.upsertTrace({
+      key: `data-source:${sourceName}:outcome`,
+      sourceName,
+      status,
+      dependencyStamp: stamp,
+      dependencyPaths: paths,
+      dependencyPathsTruncated: stamp.sourceCount > paths.length,
+    })
   }
 
   private async loadInternal<T>(
     key: string,
     sourceName: string,
-    dependencies: Record<string, number>,
+    dependencyStamp: DependencyStamp,
+    dependencyPaths: string[],
     directLoad: () => Promise<T>,
   ): Promise<T> {
-    const dependencyPaths = Object.keys(dependencies)
+    const makeTrace = (status: ContextSourceTraceStatus): ContextCacheItemTrace => ({
+      key,
+      sourceName,
+      status,
+      dependencyStamp,
+      dependencyPaths,
+      dependencyPathsTruncated: dependencyStamp.sourceCount > dependencyPaths.length,
+    })
+
     if (!this.options.forceRefresh) {
       try {
         const cached = await this.options.storage.readArtifact<T>(key)
-        if (cached && dependenciesMatch(cached.dependencies, dependencies)) {
-          this.stats.hits += 1
-          this.traceItems.push({ key, sourceName, status: "hit", dependencyPaths })
+        if (cached && dependencyStampsMatch(cached.dependencyStamp, dependencyStamp)) {
+          this.stats.cacheHits += 1
+          this.upsertTrace(makeTrace("cache_hit"))
           return cached.value
         }
       } catch {
-        this.stats.failures += 1
-        this.traceItems.push({ key, sourceName, status: "failed", dependencyPaths })
+        // Corrupted/missing cache artifact: rebuild from source without counting as source failure.
       }
     }
 
     const value = await directLoad()
-    this.stats.refreshed += 1
-    this.traceItems.push({ key, sourceName, status: "refreshed", dependencyPaths })
-    if (!hasCacheableValue(value)) return value
+    if (!hasCacheableValue(value)) {
+      this.stats.empty += 1
+      this.upsertTrace(makeTrace("empty"))
+      return value
+    }
+
+    this.stats.reloaded += 1
 
     try {
       await this.options.storage.writeArtifact(key, {
         schemaVersion: CONTEXT_CACHE_SCHEMA_VERSION,
         key,
+        sourceName,
+        scope: cacheScopeFor(sourceName),
         value,
-        dependencies,
+        dependencyStamp,
         createdAt: Date.now(),
       })
+      this.upsertTrace(makeTrace("reloaded"))
     } catch {
-      this.stats.failures += 1
-      this.traceItems.push({ key, sourceName, status: "failed", dependencyPaths })
+      this.stats.writeFailed += 1
+      // One primary list item: write_failed (reload still counted in reloaded).
+      this.upsertTrace(makeTrace("write_failed"))
     }
     return value
   }

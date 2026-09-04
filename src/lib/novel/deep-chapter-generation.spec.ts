@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest"
-import { DEFAULT_NOVEL_CONFIG, useWikiStore, type LlmConfig } from "@/stores/wiki-store"
+import { useWikiStore, type LlmConfig } from "@/stores/wiki-store"
 import type { AgentActivityEvent } from "@/lib/agent/types"
 import type { ChatMessage, RequestOverrides, StreamCallbacks } from "@/lib/llm-client"
 import type { ContextPack } from "./context-engine"
@@ -45,6 +45,7 @@ const contextPack: ContextPack = {
   characterStates: "主角谨慎，但急于确认真相。",
   soulDoc: "",
   characterAuras: "",
+  storyFrameworkBinding: "",
   cognitionStates: "主角不知道旧屋主人真实身份。",
   foreshadowingStates: "匿名信、锈钥匙尚未回收。",
   timeline: "雨夜，当晚十点。",
@@ -155,6 +156,47 @@ function createLegacyPlanComplianceDeps(reviewResults: NovelReviewResult[] = [])
 }
 
 describe("runDeepChapterGeneration", () => {
+  it("forwards every internal model request trace to one workflow collector", async () => {
+    const deps = createDeps()
+    const onRequestTrace = vi.fn()
+    let index = 0
+    vi.mocked(deps.streamChat).mockImplementation(async (
+      _config: LlmConfig,
+      messages: ChatMessage[],
+      callbacks: StreamCallbacks,
+    ) => {
+      index += 1
+      callbacks.onRequestTrace?.({
+        provider: "openai",
+        model: "test-model",
+        apiMode: "chat_completions",
+        prefixFingerprint: "stable",
+        startedAt: index * 100,
+        finishedAt: index * 100 + 50,
+        durationMs: 50,
+        status: "success",
+      })
+      const prompt = messagesPromptText(messages)
+      callbacks.onToken(prompt.includes("正文") ? chapterText("正文") : "写作任务书")
+      callbacks.onDone()
+    })
+
+    await runDeepChapterGeneration(
+      {
+        projectPath: "E:/Novel",
+        userRequest: "生成第三章",
+        chapterNumber: 3,
+        llmConfig,
+        aiWorkflowMode: "standard",
+      },
+      { onRequestTrace },
+      deps,
+    )
+
+    expect(onRequestTrace).toHaveBeenCalledTimes(vi.mocked(deps.streamChat).mock.calls.length)
+    expect(onRequestTrace).toHaveBeenCalled()
+  })
+
   it("routes workflow, prose, and de-AI stages to their configured models", async () => {
     const previousState = useWikiStore.getState()
     useWikiStore.setState({
@@ -1157,6 +1199,48 @@ describe("runDeepChapterGeneration", () => {
       .toEqual(["started", "error"])
   })
 
+  it("keeps the pre-polish draft when final polish fails", async () => {
+    const deps = createDeps()
+    vi.mocked(deps.streamChat).mockImplementation(async (
+      _config: LlmConfig,
+      messages: ChatMessage[],
+      callbacks: StreamCallbacks,
+    ) => {
+      const prompt = messagesPromptText(messages)
+      if (prompt.includes("简单审查") || prompt.includes("去AI味")) {
+        throw new Error("error decoding response body")
+      }
+      const content = prompt.includes("返修")
+        ? chapterText("返修正文内容")
+        : prompt.includes("正文")
+          ? chapterText("初稿正文内容")
+          : "写作任务书内容"
+      callbacks.onToken(content)
+      callbacks.onDone()
+    })
+    const thinking: string[] = []
+    const events: Array<{ type: string; name: string }> = []
+    const delivered: string[] = []
+
+    const result = await runDeepChapterGeneration(
+      { projectPath: "E:/Novel", userRequest: "生成第3章", chapterNumber: 3, llmConfig },
+      {
+        onThinking: (content) => thinking.push(content),
+        onWorkflowEvent: (event) => events.push(event),
+        onFinalContent: (content) => delivered.push(content),
+      },
+      deps,
+    )
+
+    expect(result.finalContent).toContain("初稿正文内容")
+    expect(result.finalContent).not.toContain("最终去AI味正文")
+    expect(delivered[0]).toContain("初稿正文内容")
+    expect(thinking.join("\n")).toContain("已保留去AI味前的正文")
+    expect(events.filter((event) => event.name === "chapter_final_polish").map((event) => event.type))
+      .toEqual(["started", "error"])
+    expect(events.some((event) => event.name === "chapter_complete" && event.type === "completed")).toBe(true)
+  })
+
   it("emits structured activity events for context extraction and stage outputs", async () => {
     const deps = createDeps()
     const activityEvents: AgentActivityEvent[] = []
@@ -1173,10 +1257,62 @@ describe("runDeepChapterGeneration", () => {
       deps,
     )
 
+    const contextOutput = activityEvents.find(
+      (event) => event.stageId === "read_context" && event.kind === "stage_output",
+    )
+
     expect(activityEvents.some((event) => event.kind === "read_source" && event.content.includes("上一章结尾"))).toBe(true)
     expect(activityEvents.some((event) => event.kind === "extract_goal" && event.content.includes("上一章结尾"))).toBe(true)
     expect(activityEvents.some((event) => event.kind === "extract_result" && event.content.includes("门缝里传来金属拖拽声"))).toBe(true)
     expect(activityEvents.some((event) => event.kind === "stage_output" && event.content.includes("任务书"))).toBe(true)
+    expect(activityEvents.some((event) => event.stageId === "final_polish")).toBe(false)
+    expect(contextOutput?.content).toContain("写作任务书和正文初稿后直接完成")
+    expect(contextOutput?.content).not.toContain("审稿和最终去AI味")
+    expect(activityEvents.some((event) => event.content.includes("进入阶段6"))).toBe(false)
+  })
+
+  it("emits a dedicated 去AI味 stage between 校验与修正 and 最终输出", async () => {
+    const deps = createDeps()
+    const activityEvents: AgentActivityEvent[] = []
+
+    await runDeepChapterGeneration(
+      {
+        projectPath: "E:/Novel",
+        userRequest: "生成第3章",
+        chapterNumber: 3,
+        llmConfig,
+        aiWorkflowMode: "strict",
+      },
+      { onActivityEvent: (event) => activityEvents.push(event) },
+      deps,
+    )
+
+    const polishStarted = activityEvents.find(
+      (event) => event.stageId === "final_polish" && event.kind === "stage_started",
+    )
+    const polishOutput = activityEvents.find(
+      (event) => event.stageId === "final_polish" && event.kind === "stage_output",
+    )
+    const validateOutputIndex = activityEvents.findIndex(
+      (event) => event.stageId === "validate_revision" && event.kind === "stage_output",
+    )
+    const polishStartedIndex = activityEvents.findIndex(
+      (event) => event.stageId === "final_polish" && event.kind === "stage_started",
+    )
+    const finalOutputIndex = activityEvents.findIndex(
+      (event) => event.stageId === "final_output" && event.kind === "final_output",
+    )
+
+    const contextOutput = activityEvents.find(
+      (event) => event.stageId === "read_context" && event.kind === "stage_output",
+    )
+
+    expect(polishStarted?.content).toContain("去除复读、机械套话和 AI 味")
+    expect(polishOutput?.content).toContain("简单审查与去AI味完成")
+    expect(contextOutput?.content).toContain("审稿和最终去AI味阶段")
+    expect(validateOutputIndex).toBeGreaterThanOrEqual(0)
+    expect(polishStartedIndex).toBeGreaterThan(validateOutputIndex)
+    expect(finalOutputIndex).toBeGreaterThan(polishStartedIndex)
   })
 
   it("injects the enabled writing style into the stage 3 draft prompt", async () => {
@@ -1211,17 +1347,24 @@ describe("runDeepChapterGeneration", () => {
     expect(capturedPrompts[1]).toContain("冷峻克制")
   })
 
-  it("does not pass app-side max_tokens limits to deep chapter model calls", async () => {
+  it("binds analysis and generation budgets to deep chapter model calls", async () => {
+    const previousState = useWikiStore.getState()
     const deps = createDeps()
-    const overrides: Array<RequestOverrides | undefined> = []
+    const requests: Array<{ model: string; maxTokens?: number }> = []
+    let sharedContextTokenBudget: number | undefined
+    vi.mocked(deps.buildContextPack).mockResolvedValue({ ...contextPack, outline: "" })
+    vi.mocked(deps.contextPackToPrompt).mockImplementation((_pack, tokenBudget) => {
+      sharedContextTokenBudget = tokenBudget
+      return "上下文包内容"
+    })
     vi.mocked(deps.streamChat).mockImplementation(async (
-      _config: LlmConfig,
+      config: LlmConfig,
       messages: ChatMessage[],
       callbacks: StreamCallbacks,
       _signal,
       requestOverrides,
     ) => {
-      overrides.push(requestOverrides)
+      requests.push({ model: config.model, maxTokens: requestOverrides?.max_tokens })
       const prompt = messagesPromptText(messages)
       const content = prompt.includes("简单审查") || prompt.includes("去AI味")
         ? chapterText("最终无上限正文", 3000)
@@ -1234,14 +1377,100 @@ describe("runDeepChapterGeneration", () => {
       callbacks.onDone()
     })
 
+    useWikiStore.setState({
+      defaultLlmModel: "workflow-provider/workflow-model",
+      providerConfigs: {
+        "workflow-provider": {
+          enabled: true,
+          apiKey: "workflow-key",
+          baseUrl: "https://workflow.example.test/v1",
+          maxContextSize: 1_000_000,
+          maxOutputTokens: 393_216,
+          reasoning: { mode: "auto" },
+          savedModels: [{ id: "workflow", name: "Workflow", model: "workflow-model", createdAt: 1 }],
+        },
+        "deai-provider": {
+          enabled: true,
+          apiKey: "deai-key",
+          baseUrl: "https://deai.example.test/v1",
+          maxContextSize: 204_800,
+          maxOutputTokens: 65_536,
+          reasoning: { mode: "auto" },
+          savedModels: [{ id: "deai", name: "De-AI", model: "de-ai-model", createdAt: 2 }],
+        },
+      },
+      novelConfig: {
+        ...previousState.novelConfig,
+        defaultLlmModel: "workflow-provider/workflow-model",
+        deAiModel: "deai-provider/de-ai-model",
+        deepPreviousChaptersAnalysis: false,
+      },
+    })
+
+    try {
+      await runDeepChapterGeneration(
+        {
+          projectPath: "E:/Novel",
+          userRequest: "生成第三章",
+          chapterNumber: 3,
+          // Auto reasoning carries no output floor, so the per-stage budgets show through.
+          llmConfig: {
+            ...llmConfig,
+            model: "writer-model",
+            maxContextSize: 262_144,
+            maxOutputTokens: 393_216,
+            reasoning: { mode: "auto" },
+          },
+        },
+        {},
+        deps,
+      )
+
+      expect(requests).toContainEqual({ model: "workflow-model", maxTokens: 40_000 })
+      expect(requests).toContainEqual({ model: "writer-model", maxTokens: 39_321 })
+      expect(requests).toContainEqual({ model: "de-ai-model", maxTokens: 30_720 })
+      // 共享资料包仍受最小的 204800-token 去 AI 味模型限制。
+      expect(sharedContextTokenBudget).toBe(133_120)
+    } finally {
+      useWikiStore.setState({
+        aiChatModel: previousState.aiChatModel,
+        defaultLlmModel: previousState.defaultLlmModel,
+        providerConfigs: previousState.providerConfigs,
+        novelConfig: previousState.novelConfig,
+      })
+    }
+  })
+
+  it("raises stage output to the floor the configured reasoning level needs", async () => {
+    const deps = createDeps()
+    const overrides: Array<RequestOverrides | undefined> = []
+    vi.mocked(deps.streamChat).mockImplementation(async (
+      _config: LlmConfig,
+      messages: ChatMessage[],
+      callbacks: StreamCallbacks,
+      _signal,
+      requestOverrides,
+    ) => {
+      overrides.push(requestOverrides)
+      const prompt = messagesPromptText(messages)
+      callbacks.onToken(prompt.includes("正文") ? chapterText("思考档位正文", 3000) : "写作任务书内容")
+      callbacks.onDone()
+    })
+
     await runDeepChapterGeneration(
+      // llmConfig requests "high" reasoning, which needs 16384 output tokens
+      // before it can emit any final content.
       { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig },
       {},
       deps,
     )
 
     expect(overrides.length).toBeGreaterThan(0)
-    expect(overrides.every((item) => item?.max_tokens === undefined)).toBe(true)
+    // Analysis is raised to the 16384 thinking floor; generation stays at
+    // the larger window-fraction budget (30720 on the shared 204800 window).
+    expect(overrides.every((item) => (item?.max_tokens ?? 0) >= 16_384)).toBe(true)
+    expect(overrides.some((item) => item?.max_tokens === 16_384)).toBe(true)
+    expect(overrides.some((item) => item?.max_tokens === 30_720)).toBe(true)
   })
 
   it("preserves configured model reasoning for chapter generation calls", async () => {
@@ -1309,32 +1538,103 @@ describe("runDeepChapterGeneration", () => {
 
     expect(result.finalContent).toContain("最终兜底正文")
     expect(overrides[0]?.reasoning).toBeUndefined()
-    expect(overrides[1]).toEqual({ reasoning: { mode: "off" } })
+    expect(overrides[1]).toEqual({
+      // Budgets are planned once per run, from the configured "high" reasoning
+      // level; the retry only turns thinking off, and max_tokens is a ceiling.
+      max_tokens: 16_384,
+      reasoning: { mode: "off" },
+    })
+  })
+
+  it("strips Gemini thought summaries out of standard-mode chapter drafts", async () => {
+    const deps = createDeps()
+    const dump = [
+      "**Defining the Request**",
+      "",
+      "The user wants the full text for Chapter 14.",
+      "",
+      "**Pinpointing Chapter Details**",
+      "",
+      "I need to keep Ye Ren in Black Water Alley.",
+    ].join("\n")
+    vi.mocked(deps.streamChat).mockImplementation(async (
+      _config: LlmConfig,
+      messages: ChatMessage[],
+      callbacks: StreamCallbacks,
+    ) => {
+      const prompt = messagesPromptText(messages)
+      const body = prompt.includes("简单审查") || prompt.includes("去AI味")
+        ? chapterText("最终兜底正文", 3000)
+        : prompt.includes("返修")
+          ? chapterText("返修兜底正文", 3000)
+          : prompt.includes("正文")
+            ? chapterText("初稿兜底正文", 3000)
+            : "写作任务书内容"
+      callbacks.onToken(body === "写作任务书内容" ? body : `${dump}\n\n${body}`)
+      callbacks.onDone()
+    })
+
+    const result = await runDeepChapterGeneration(
+      {
+        projectPath: "E:/Novel",
+        userRequest: "生成第三章",
+        chapterNumber: 3,
+        llmConfig,
+        aiWorkflowMode: "standard",
+      },
+      {},
+      deps,
+    )
+
+    expect(result.draftContent).toContain("初稿兜底正文")
+    expect(result.draftContent).not.toContain("Defining the Request")
+    expect(result.finalContent).not.toContain("Defining the Request")
+    expect(result.finalContent).not.toContain("The user wants")
+    expect(result.finalContent.length).toBeGreaterThan(500)
   })
 
   it("uses fast, standard, and strict workflow routes", async () => {
-    const fastDeps = createDeps()
+    const skippedCollect = vi.fn(async () => ({ markdown: "", searchedNames: [], notes: [] }))
+    const fastDeps = { ...createDeps(), collectWritingEntityWebSearch: skippedCollect }
+    const fastActivity: AgentActivityEvent[] = []
     await runDeepChapterGeneration(
       { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig, aiWorkflowMode: "fast" },
-      {},
+      { onActivityEvent: (event) => fastActivity.push(event) },
       fastDeps,
     )
     expect(fastDeps.streamChat).toHaveBeenCalledTimes(2)
     expect(fastDeps.reviewChapter).not.toHaveBeenCalled()
+    expect(skippedCollect).not.toHaveBeenCalled()
+    expect(fastActivity.some((event) => event.content.includes("进入阶段6"))).toBe(false)
+    expect(fastActivity.some((event) => event.content.includes("审稿和最终去AI味"))).toBe(false)
 
-    const standardDeps = createDeps()
+    const standardCollect = vi.fn(async () => ({ markdown: "", searchedNames: [], notes: [] }))
+    const standardDeps = { ...createDeps(), collectWritingEntityWebSearch: standardCollect }
     const standardThinking: string[] = []
+    const standardActivity: AgentActivityEvent[] = []
     await runDeepChapterGeneration(
       { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig, aiWorkflowMode: "standard" },
-      { onThinking: (content) => standardThinking.push(content) },
+      {
+        onThinking: (content) => standardThinking.push(content),
+        onActivityEvent: (event) => standardActivity.push(event),
+      },
       standardDeps,
     )
     expect(standardDeps.streamChat).toHaveBeenCalledTimes(2)
     expect(standardDeps.reviewChapter).not.toHaveBeenCalled()
     expect(standardThinking.join("\n")).toContain("阶段4：标准完成")
     expect(standardThinking.join("\n")).not.toContain("快速模式")
+    expect(standardThinking.join("\n")).not.toContain("进入阶段6")
+    expect(standardActivity.some((event) => event.content.includes("进入阶段6"))).toBe(false)
+    expect(standardActivity.some((event) => event.content.includes("审稿和最终去AI味"))).toBe(false)
+    expect(standardCollect).toHaveBeenCalled()
 
-    const strictDeps = createDeps()
+    const collectWritingEntityWebSearch = vi.fn(async () => ({
+      markdown: "",
+      searchedNames: [] as string[],
+      notes: [] as string[],
+    }))
+    const strictDeps = { ...createDeps(), collectWritingEntityWebSearch }
     await runDeepChapterGeneration(
       { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig, aiWorkflowMode: "strict" },
       {},
@@ -1342,32 +1642,153 @@ describe("runDeepChapterGeneration", () => {
     )
     expect(strictDeps.streamChat).toHaveBeenCalledTimes(3)
     expect(strictDeps.reviewChapter).toHaveBeenCalled()
+    expect(collectWritingEntityWebSearch).toHaveBeenCalled()
   })
 
-  it("keeps AI review mandatory in strict mode even when the global deep chapter review switch is off", async () => {
-    const previousNovelConfig = useWikiStore.getState().novelConfig
+  it("skips entity web search in standard and strict when writingWebSearchEnabled is off", async () => {
+    const previousState = useWikiStore.getState()
     useWikiStore.setState({
       novelConfig: {
-        ...DEFAULT_NOVEL_CONFIG,
-        ...previousNovelConfig,
-        deepChapterReview: false,
+        ...previousState.novelConfig,
+        writingWebSearchEnabled: false,
       },
     })
     try {
-      const deps = createDeps()
-      const events: Array<{ name: string; result?: string }> = []
+      const skippedCollect = vi.fn(async () => ({ markdown: "", searchedNames: [], notes: [] }))
+      await runDeepChapterGeneration(
+        { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig, aiWorkflowMode: "standard" },
+        {},
+        { ...createDeps(), collectWritingEntityWebSearch: skippedCollect },
+      )
+      expect(skippedCollect).not.toHaveBeenCalled()
 
       await runDeepChapterGeneration(
         { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig, aiWorkflowMode: "strict" },
-        { onWorkflowEvent: (event) => events.push(event) },
-        deps,
+        {},
+        { ...createDeps(), collectWritingEntityWebSearch: skippedCollect },
       )
-
-      expect(deps.reviewChapter).toHaveBeenCalled()
-      expect(events.find((event) => event.name === "chapter_review" && event.result)?.result).toContain("AI 审稿完成")
+      expect(skippedCollect).not.toHaveBeenCalled()
     } finally {
-      useWikiStore.setState({ novelConfig: previousNovelConfig })
+      useWikiStore.setState({ novelConfig: previousState.novelConfig })
     }
+  })
+
+  it("injects strict-mode entity web search into the chapter context pack", async () => {
+    const research = "## 外部检索（仅补本地缺失实体）\n\n### 黄蓉\n- 资料 https://example.test/hr\n  公开摘要"
+    const seenPacks: ContextPack[] = []
+    const deps = createDeps()
+    vi.mocked(deps.contextPackToPrompt).mockImplementation((pack) => {
+      seenPacks.push(pack)
+      return pack.searchResults || "上下文包内容"
+    })
+    await runDeepChapterGeneration(
+      { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig, aiWorkflowMode: "strict" },
+      {},
+      {
+        ...deps,
+        collectWritingEntityWebSearch: vi.fn(async () => ({
+          markdown: research,
+          searchedNames: ["黄蓉"],
+          notes: [],
+        })),
+      },
+    )
+    expect(seenPacks.some((pack) => pack.searchResults.includes(research))).toBe(true)
+  })
+
+  it("passes the search-only outline to strict-mode entity candidate extraction", async () => {
+    const collectWritingEntityWebSearch = vi.fn(async () => ({
+      markdown: "",
+      searchedNames: [] as string[],
+      notes: [] as string[],
+    }))
+    const deps = createDeps()
+    vi.mocked(deps.buildContextPack).mockResolvedValue({
+      ...contextPack,
+      outline: "总纲：877型基洛级潜艇。",
+      entitySearchOutline: "第3章章纲：雨夜旧屋。",
+    })
+
+    await runDeepChapterGeneration(
+      { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig, aiWorkflowMode: "strict" },
+      {},
+      { ...deps, collectWritingEntityWebSearch },
+    )
+
+    expect(collectWritingEntityWebSearch).toHaveBeenCalledWith(expect.objectContaining({
+      outline: "第3章章纲：雨夜旧屋。",
+      contextPack: expect.objectContaining({
+        outline: "总纲：877型基洛级潜艇。",
+        entitySearchOutline: "第3章章纲：雨夜旧屋。",
+      }),
+    }))
+  })
+
+  it("emits web_search workflow events when strict mode finds external sources", async () => {
+    const events: Array<{ type: string; name: string; result?: string; params?: Record<string, unknown> }> = []
+    await runDeepChapterGeneration(
+      { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig, aiWorkflowMode: "strict" },
+      { onWorkflowEvent: (event) => events.push(event) },
+      {
+        ...createDeps(),
+        collectWritingEntityWebSearch: vi.fn(async () => ({
+          markdown: "## 外部检索\n\n### 黄蓉\n- 黄蓉简介 https://example.test/hr",
+          searchedNames: ["黄蓉"],
+          notes: [],
+          items: [{
+            name: "黄蓉",
+            results: [{
+              title: "黄蓉简介",
+              url: "https://example.test/hr",
+              snippet: "公开摘要",
+              source: "example.test",
+            }],
+          }],
+        })),
+      },
+    )
+
+    expect(events.some((event) => event.type === "started" && event.name === "web_search")).toBe(true)
+    const completed = events.find((event) => event.type === "completed" && event.name === "web_search")
+    expect(completed?.params).toMatchObject({ query: "黄蓉" })
+    const persisted = JSON.parse(String(completed?.result ?? "{}")) as {
+      content?: string
+      searchedNames?: string[]
+      items?: Array<{ name: string; results: Array<{ title: string; url: string; snippet: string; source: string }> }>
+    }
+    expect(persisted.searchedNames).toEqual(["黄蓉"])
+    expect(persisted.items?.[0]?.results[0]).toEqual({
+      title: "黄蓉简介",
+      url: "https://example.test/hr",
+      snippet: "公开摘要",
+      source: "example.test",
+    })
+    expect(persisted.content).toContain("黄蓉")
+    expect(persisted.content).toContain("公开摘要")
+    expect(persisted.content).toContain("example.test")
+    expect(persisted.content).not.toContain("https://example.test/hr")
+    expect(completed?.params?.sources).toEqual(["黄蓉简介 · example.test"])
+  })
+
+  it("emits failed web_search workflow events when entity search errors", async () => {
+    const events: Array<{ type: string; name: string; result?: string; params?: Record<string, unknown> }> = []
+    await runDeepChapterGeneration(
+      { projectPath: "E:/Novel", userRequest: "生成第三章", chapterNumber: 3, llmConfig, aiWorkflowMode: "strict" },
+      { onWorkflowEvent: (event) => events.push(event) },
+      {
+        ...createDeps(),
+        collectWritingEntityWebSearch: vi.fn(async () => ({
+          markdown: "",
+          searchedNames: [] as string[],
+          notes: ["搜索「李鸿章」失败：网络超时"],
+          items: [],
+        })),
+      },
+    )
+
+    const failed = events.find((event) => event.name === "web_search" && event.type === "error")
+    expect(failed).toBeDefined()
+    expect(failed?.result).toContain("网络超时")
   })
 
   it("emits visible workflow events for the chapter multi-task loop", async () => {
@@ -1618,6 +2039,46 @@ describe("runDeepChapterGeneration", () => {
     expect(deps.reviewChapter).toHaveBeenCalledWith("E:/Novel", expandedDraft, 3, expect.objectContaining({}))
     expect(thinking.join("\n")).toContain("阶段3：正文扩写补足")
     expect(thinking.join("\n")).toContain("阶段6：简单审查与去AI味")
+  })
+
+  it("fails the workflow when expansion is still far below the minimum chapter length", async () => {
+    const responses = [
+      "写作任务书内容",
+      "请提供第239章章纲后再继续。",
+      "当前资料不足，无法扩写。",
+    ]
+    const deps: DeepChapterGenerationDeps = {
+      buildContextPack: vi.fn(async () => contextPack),
+      contextPackToPrompt: vi.fn(() => "上下文包内容"),
+      reviewChapter: vi.fn(async () => []),
+      streamChat: vi.fn(async (_config: LlmConfig, _messages: ChatMessage[], callbacks: StreamCallbacks) => {
+        callbacks.onToken(responses.shift() ?? "")
+        callbacks.onDone()
+      }),
+    }
+    const events: Array<{ type: string; name: string; result?: string }> = []
+
+    await expect(runDeepChapterGeneration(
+      { projectPath: "E:/Novel", userRequest: "生成第239章", chapterNumber: 239, llmConfig },
+      { onWorkflowEvent: (event) => events.push(event) },
+      deps,
+    )).rejects.toThrow(/扩写后仅约 .*低于最低完成线/)
+
+    expect(deps.reviewChapter).not.toHaveBeenCalled()
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "completed",
+      name: "chapter_draft",
+      result: expect.stringContaining("低于最低完成线"),
+    }))
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "error",
+      name: "chapter_expansion",
+      result: expect.stringContaining("章节正文生成失败"),
+    }))
+    expect(events).not.toContainEqual(expect.objectContaining({
+      type: "completed",
+      name: "chapter_expansion",
+    }))
   })
 
   it("does not force expansion after final polish even when the result is short", async () => {

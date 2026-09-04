@@ -1,3 +1,5 @@
+import { isThoughtDumpText, stripThoughtDumpFromText } from "@/lib/thought-dump"
+
 function stripThinkingBlocks(content: string): string {
   let result = content
   // 1. 移除完整的 <think>...</think> 或 <thinking>...</thinking> 块
@@ -20,6 +22,23 @@ function stripThinkingBlocks(content: string): string {
   return result
 }
 
+/** 完成通知类伪标题（如「第 32 章正文已按章纲重写完成。」）不得当作章名。 */
+const CHAPTER_TITLE_STATUS_RE = /(?:完成|重写|已按|生成|工作流)/
+
+/**
+ * 判断一行是否像真实章节标题（「第N章 查分夜」），而不是完成通知。
+ * 要求「第N章」后有分隔与短标题名，且不含完成态动词簇。
+ */
+export function isPlausibleChapterTitleLine(line: string): boolean {
+  const trimmed = line.trim().replace(/^#{1,6}\s*/, "")
+  const match = trimmed.match(/^第\s*\d+\s*章(?:\s*[：:\-—–]?\s*|\s+)(.+)$/)
+  if (!match?.[1]) return false
+  const name = match[1].trim()
+  if (!name || name.length > 40) return false
+  if (CHAPTER_TITLE_STATUS_RE.test(name)) return false
+  return true
+}
+
 /**
  * 从内容开头提取章节标题，并返回清理后的行数组和提取到的标题。
  * 标题格式：# 第X章 标题名 或 第X章 标题名
@@ -32,6 +51,9 @@ function extractLeadingTitle(lines: string[]): { lines: string[]; title: string 
   while (index < lines.length && !lines[index].trim()) index += 1
 
   const firstLine = lines[index]?.trim() ?? ""
+  if (!isPlausibleChapterTitleLine(firstLine)) {
+    return { lines, title: null }
+  }
 
   // 匹配 # 第X章 标题 格式
   const headingMatch = firstLine.match(/^#{1,6}\s*(第\s*\d+\s*章.*)$/)
@@ -54,6 +76,27 @@ function extractLeadingTitle(lines: string[]): { lines: string[]; title: string 
   }
 
   return { lines, title: null }
+}
+
+/**
+ * 独占一行的正文标签，如「正文：」「以下是本章正文」「【正文】」「**正文**」。
+ * 必须整行匹配，避免误删以「正文」开头的叙述句。
+ */
+const LEADING_BODY_LABEL_RE =
+  /^(?:#{1,6}\s*)?(?:\*\*|__)?\s*[【[]?\s*(?:以下(?:是|为)\s*)?(?:本章)?正文(?:如下)?\s*[\]】]?\s*[：:]?\s*(?:\*\*|__)?$/
+
+/** 剥掉开头的正文标签行（含其后空行）。 */
+function stripLeadingBodyLabel(lines: string[]): string[] {
+  let index = 0
+
+  while (index < lines.length && !lines[index].trim()) index += 1
+
+  while (index < lines.length && LEADING_BODY_LABEL_RE.test(lines[index].trim())) {
+    index += 1
+    while (index < lines.length && !lines[index].trim()) index += 1
+  }
+
+  return index > 0 ? lines.slice(index) : lines
 }
 
 function stripLeadingMeta(lines: string[]): string[] {
@@ -79,7 +122,8 @@ function stripLeadingMeta(lines: string[]): string[] {
     index += 1
   }
 
-  return lines.slice(index)
+  // 标签也可能出现在章节标题之后，例如「第240章 归零 / 正文：」。
+  return stripLeadingBodyLabel(lines.slice(index))
 }
 
 function stripTrailingAssistantOffer(lines: string[]): string[] {
@@ -98,23 +142,25 @@ function stripCitationSyntax(content: string): string {
     .replace(/\[(?:\d+(?:\s*,\s*\d+)*)\]/g, "")
 }
 
-export interface CleanedChapterContent {
+interface CleanedChapterContent {
   content: string
   title: string | null
 }
 
-/**
- * 清理生成的章节内容，同时提取标题。
- * 返回对象包含：
- * - content: 清理后的纯正文（移除已提取的标题行）
- * - title: 提取到的标题文字（如 "第3章 初入江湖"），如果没有则为 null
- */
-export function cleanGeneratedChapterContentWithTitle(content: string): CleanedChapterContent {
-  const withoutThinking = stripThinkingBlocks(content).replace(/\r\n?/g, "\n")
+function cleanChapterContentCore(
+  content: string,
+  options: { dropTrailingOffer: boolean },
+): CleanedChapterContent {
+  const withoutThoughtDump = stripThoughtDumpFromText(content)
+  const withoutThinking = stripThinkingBlocks(withoutThoughtDump).replace(/\r\n?/g, "\n")
   const withoutCitations = stripCitationSyntax(withoutThinking)
-  const allLines = withoutCitations.split("\n")
+  // 标签先剥，否则「正文：」挡在前面会让章节标题识别不到。
+  const allLines = stripLeadingBodyLabel(withoutCitations.split("\n"))
   const { lines: linesWithoutTitle, title } = extractLeadingTitle(allLines)
-  const cleanedLines = stripTrailingAssistantOffer(stripLeadingMeta(linesWithoutTitle))
+  const strippedLines = stripLeadingMeta(linesWithoutTitle)
+  const cleanedLines = options.dropTrailingOffer
+    ? stripTrailingAssistantOffer(strippedLines)
+    : strippedLines
 
   const cleanedContent = cleanedLines
     .join("\n")
@@ -137,6 +183,39 @@ export function cleanGeneratedChapterContentWithTitle(content: string): CleanedC
     content: finalContent,
     title,
   }
+}
+
+/**
+ * 清理生成的章节内容，同时提取标题。
+ * 返回对象包含：
+ * - content: 清理后的纯正文（移除已提取的标题行）
+ * - title: 提取到的标题文字（如 "第3章 初入江湖"），如果没有则为 null
+ */
+export function cleanGeneratedChapterContentWithTitle(content: string): CleanedChapterContent {
+  return cleanChapterContentCore(content, { dropTrailingOffer: true })
+}
+
+/**
+ * 清理章节正文用于会话内展示：与保存共用同一套剥离规则，但
+ * - 保留开头的章节标题行（保存路径会把标题拆成独立字段）；
+ * - 不做结尾「要不要我继续」裁剪，避免正文里的对白被当成助手话术截断。
+ */
+export function cleanGeneratedChapterContentForDisplay(content: string): string {
+  const { content: body, title } = cleanChapterContentCore(content, { dropTrailingOffer: false })
+  if (!body.trim()) {
+    // Thought dumps must not bounce back as the chapter bubble.
+    if (isThoughtDumpText(content) || !stripThoughtDumpFromText(content).trim()) {
+      return ""
+    }
+    return content.trim()
+  }
+  if (!title) return body
+  // 章节草稿要求首行是「# 第X章 标题」，按原样保留标题行的 Markdown 形态。
+  const originalTitleLine = content
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.replace(/^#{1,6}\s*/, "") === title)
+  return `${originalTitleLine ?? title}\n\n${body}`
 }
 
 /**

@@ -3,13 +3,23 @@ import { Plus, Trash2, ChevronDown, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { useWikiStore, type ProviderOverride, type SavedModel, type ReasoningConfig } from "@/stores/wiki-store"
+import { useWikiStore, type ProviderConfigs, type ProviderOverride, type SavedModel, type ReasoningConfig } from "@/stores/wiki-store"
 import { ContextSizeSelector } from "../context-size-selector"
+import { OutputTokensSelector } from "../output-tokens-selector"
 import { resolveConfig } from "../preset-resolver"
 import { fetchLlmModelList } from "@/lib/settings-model-list"
 import { useBatchModelTest } from "../hooks/use-batch-model-test"
 import { useTranslation } from "react-i18next"
-import { ReasoningControls } from "./llm-provider-section"
+import {
+  FunctionCallingControls,
+  ReasoningControls,
+  withOutputRoomForReasoning,
+} from "./llm-provider-section"
+import {
+  MIN_USER_LLM_CONTEXT_SIZE,
+  normalizeUserLlmContextSize,
+  normalizeUserLlmMaxOutputTokens,
+} from "@/lib/llm-context-size"
 
 interface CustomProviderCard {
   id: string
@@ -19,73 +29,64 @@ interface CustomProviderCard {
   apiKey: string
   model: string
   maxContextSize?: number
+  maxOutputTokens?: number
   reasoning?: ReasoningConfig
+  functionCallingEnabled?: boolean
   enabled: boolean
   savedModels: SavedModel[]
+}
+
+export function listCustomProviderCards(providerConfigs: ProviderConfigs): CustomProviderCard[] {
+  return Object.keys(providerConfigs)
+    .filter((key) => key.startsWith("custom-"))
+    .map((key) => {
+      const config = providerConfigs[key] ?? {}
+      return {
+        id: key,
+        label: config.label ?? "自定义模型",
+        apiMode: config.apiMode || "chat_completions",
+        baseUrl: config.baseUrl || "",
+        apiKey: config.apiKey || "",
+        model: config.model || "",
+        maxContextSize: normalizeUserLlmContextSize(config.maxContextSize),
+        maxOutputTokens: config.maxOutputTokens,
+        reasoning: config.reasoning,
+        functionCallingEnabled: config.functionCallingEnabled,
+        enabled: config.enabled ?? true,
+        savedModels: config.savedModels || [],
+      }
+    })
 }
 
 export function CustomProviderCards() {
   const providerConfigs = useWikiStore((s) => s.providerConfigs)
   const setProviderConfigs = useWikiStore((s) => s.setProviderConfigs)
-  const activePresetId = useWikiStore((s) => s.activePresetId)
   const setActivePresetId = useWikiStore((s) => s.setActivePresetId)
-
-  // Load existing custom provider configs as cards
-  const [cards, setCards] = useState<CustomProviderCard[]>(() => {
-    const customKeys = Object.keys(providerConfigs).filter((k) => k.startsWith("custom-"))
-    return customKeys.map((key) => {
-      const config = providerConfigs[key]
-      return {
-        id: key,
-        label: config.label || "自定义模型",
-        apiMode: config.apiMode || "chat_completions",
-        baseUrl: config.baseUrl || "",
-        apiKey: config.apiKey || "",
-        model: config.model || "",
-        maxContextSize: config.maxContextSize,
-        reasoning: config.reasoning,
-        enabled: config.enabled ?? true,
-        savedModels: config.savedModels || [],
-      }
-    })
-  })
+  const cards = useMemo(() => listCustomProviderCards(providerConfigs), [providerConfigs])
 
   function addCard() {
     const newId = `custom-${Date.now()}`
-    const newCard: CustomProviderCard = {
-      id: newId,
-      label: "自定义模型",
-      apiMode: "chat_completions",
-      baseUrl: "",
-      apiKey: "",
-      model: "",
-      enabled: true,
-      savedModels: [],
-    }
-    setCards([...cards, newCard])
-
-    // Also add to store
-    const newConfigs = {
-      ...providerConfigs,
+    const current = useWikiStore.getState().providerConfigs
+    const newConfigs: ProviderConfigs = {
+      ...current,
       [newId]: {
-        label: newCard.label,
-        apiMode: newCard.apiMode,
-        baseUrl: newCard.baseUrl,
-        apiKey: newCard.apiKey,
-        model: newCard.model,
+        label: "自定义模型",
+        apiMode: "chat_completions",
+        baseUrl: "",
+        apiKey: "",
+        model: "",
+        maxContextSize: normalizeUserLlmContextSize(undefined),
         enabled: true,
-        savedModels: newCard.savedModels,
+        savedModels: [],
       },
     }
     setProviderConfigs(newConfigs)
-    persistConfigs(newConfigs)
+    void persistConfigs(newConfigs)
   }
 
   function updateCard(id: string, updates: Partial<CustomProviderCard>) {
-    setCards(cards.map((c) => (c.id === id ? { ...c, ...updates } : c)))
-
-    // Update store — 用 ?? 回退到 store 已有值，避免 updates 中未指定的字段被 undefined 覆盖
-    const prev = providerConfigs[id] ?? {}
+    const current = useWikiStore.getState().providerConfigs
+    const prev = current[id] ?? {}
     const updatedConfig: ProviderOverride = {
       ...prev,
       label: updates.label ?? prev.label,
@@ -93,36 +94,43 @@ export function CustomProviderCards() {
       baseUrl: updates.baseUrl ?? prev.baseUrl,
       apiKey: updates.apiKey ?? prev.apiKey,
       model: updates.model ?? prev.model,
-      maxContextSize: updates.maxContextSize ?? prev.maxContextSize,
+      maxContextSize: normalizeUserLlmContextSize(
+        updates.maxContextSize ?? prev.maxContextSize,
+      ),
+      ...(updates.maxOutputTokens !== undefined || prev.maxOutputTokens !== undefined
+        ? {
+            maxOutputTokens: normalizeUserLlmMaxOutputTokens(
+              updates.maxOutputTokens ?? prev.maxOutputTokens,
+            ),
+          }
+        : {}),
       reasoning: updates.reasoning ?? prev.reasoning,
+      functionCallingEnabled: updates.functionCallingEnabled ?? prev.functionCallingEnabled,
       enabled: updates.enabled ?? prev.enabled ?? true,
       savedModels: updates.savedModels ?? prev.savedModels,
     }
     const newConfigs = {
-      ...providerConfigs,
+      ...current,
       [id]: updatedConfig,
     }
     setProviderConfigs(newConfigs)
-    persistConfigs(newConfigs)
+    void persistConfigs(newConfigs)
   }
 
   function deleteCard(id: string) {
     if (!confirm("确定删除此配置吗？")) return
 
-    setCards(cards.filter((c) => c.id !== id))
-
-    // Remove from store
-    const newConfigs = { ...providerConfigs }
+    const current = useWikiStore.getState().providerConfigs
+    const newConfigs = { ...current }
     delete newConfigs[id]
     setProviderConfigs(newConfigs)
 
-    // If this was active, deactivate
-    if (activePresetId === id) {
+    if (useWikiStore.getState().activePresetId === id) {
       setActivePresetId(null)
-      persistActiveId(null)
+      void persistActiveId(null)
     }
 
-    persistConfigs(newConfigs)
+    void persistConfigs(newConfigs)
   }
 
   function toggleEnabled(id: string) {
@@ -131,14 +139,22 @@ export function CustomProviderCards() {
     updateCard(id, { enabled: !card.enabled })
   }
 
-  async function persistConfigs(newConfigs: typeof providerConfigs) {
-    const { saveProviderConfigs } = await import("@/lib/project-store")
-    await saveProviderConfigs(newConfigs)
+  async function persistConfigs(newConfigs: ProviderConfigs) {
+    try {
+      const { saveProviderConfigs } = await import("@/lib/project-store")
+      await saveProviderConfigs(newConfigs)
+    } catch (error) {
+      console.error("保存自定义模型配置失败:", error)
+    }
   }
 
   async function persistActiveId(id: string | null) {
-    const { saveActivePresetId } = await import("@/lib/project-store")
-    await saveActivePresetId(id)
+    try {
+      const { saveActivePresetId } = await import("@/lib/project-store")
+      await saveActivePresetId(id)
+    } catch (error) {
+      console.error("保存当前模型预设失败:", error)
+    }
   }
 
   return (
@@ -231,6 +247,7 @@ function CustomProviderCardItem({
       baseUrl: card.baseUrl,
       apiMode: card.apiMode,
       maxContextSize: card.maxContextSize,
+      functionCallingEnabled: card.functionCallingEnabled,
     }
     return resolveConfig(preset, override, llmConfig)
   }, [card, llmConfig])
@@ -697,15 +714,30 @@ function CustomProviderCardItem({
           <div className="space-y-2">
             <Label className="text-xs">{t("settings.sections.llm.contextWindow")}</Label>
             <ContextSizeSelector
-              value={card.maxContextSize ?? 131072}
+              value={card.maxContextSize ?? MIN_USER_LLM_CONTEXT_SIZE}
               onChange={(v) => onUpdate({ maxContextSize: v })}
+            />
+          </div>
+
+          {/* Output ceiling */}
+          <div className="space-y-2">
+            <Label className="text-xs">{t("settings.sections.llm.maxOutputTokens")}</Label>
+            <OutputTokensSelector
+              value={card.maxOutputTokens}
+              contextWindow={card.maxContextSize ?? MIN_USER_LLM_CONTEXT_SIZE}
+              onChange={(v) => onUpdate({ maxOutputTokens: v })}
             />
           </div>
 
           {/* Reasoning / thinking */}
           <ReasoningControls
             value={card.reasoning ?? { mode: "auto" }}
-            onChange={(reasoning) => onUpdate({ reasoning })}
+            onChange={(next) => onUpdate(withOutputRoomForReasoning(next, card.maxOutputTokens))}
+          />
+
+          <FunctionCallingControls
+            enabled={card.functionCallingEnabled !== false}
+            onChange={(functionCallingEnabled) => onUpdate({ functionCallingEnabled })}
           />
 
           {/* Delete */}

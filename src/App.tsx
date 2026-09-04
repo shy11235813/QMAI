@@ -4,11 +4,13 @@ import { useWikiStore } from "@/stores/wiki-store"
 import { useReviewStore } from "@/stores/review-store"
 import { isTauri, pickDirectory } from "@/lib/platform"
 import { useChatStore } from "@/stores/chat-store"
+import { useOutlineChatStore } from "@/stores/outline-chat-store"
 import { openProject, fileExists, listDirectory, readFile } from "@/commands/fs"
-import { getLastProject, saveLastProject, loadLlmConfig, loadAiChatModel, loadDefaultLlmModel, loadLanguage, loadEmbeddingConfig, loadProviderConfigs, loadActivePresetId, loadProxyConfig, loadScheduledImportConfig, saveScheduledImportConfig, loadSourceWatchConfig, loadNovelMode, loadNovelConfig, loadRevisionFeedbackWindowConfig, loadTheme, loadMaxHistoryMessages, loadUiFontFamily, loadVisualStyle, saveLlmConfig, loadLastReadChapter, loadMcpConfig } from "@/lib/project-store"
+import { getLastProject, saveLastProject, loadLlmConfig, loadAiChatModel, loadAiWorkflowMode, loadDefaultLlmModel, loadLanguage, loadEmbeddingConfig, loadProviderConfigs, loadActivePresetId, loadProxyConfig, loadNovelMode, loadNovelConfig, loadRevisionFeedbackWindowConfig, loadTheme, loadMaxHistoryMessages, loadUiFontFamily, loadVisualStyle, saveLlmConfig, loadLastReadChapter, loadMcpConfig, loadSearchApiConfig, loadOutlineWorkflowMode } from "@/lib/project-store"
 import { loadReviewItems, loadChatHistory, saveChatHistory, saveReviewItems } from "@/lib/persist"
 import { initializeAiOutlineModelFromStorage } from "@/lib/ai-outline-model-initialization"
 import { setupAutoSave, teardownAutoSave } from "@/lib/auto-save"
+import { flushAppState } from "@/lib/web-store"
 import { checkForAppUpdate } from "@/lib/app-updater"
 import { initAnalytics } from "@/lib/analytics"
 import { AppLayout } from "@/components/layout/app-layout"
@@ -16,17 +18,18 @@ import { WelcomeScreen } from "@/components/project/welcome-screen"
 import { CreateProjectDialog } from "@/components/project/create-project-dialog"
 import { formatAppTitle } from "@/lib/app-title"
 import { resetProjectState } from "@/lib/reset-project-state"
-import { LLM_PRESETS } from "@/components/settings/llm-presets"
+import { findLlmPresetById } from "@/components/settings/llm-presets"
 import { resolveConfig } from "@/components/settings/preset-resolver"
 import { toast } from "@/lib/toast"
 import type { WikiProject } from "@/types/wiki"
 import { applyTheme, watchSystemTheme } from "@/lib/theme-utils"
 import { applyUiFontFamily } from "@/lib/font-settings"
 import { applyVisualStyle } from "@/lib/visual-style-settings"
-import { normalizePath } from "@/lib/path-utils"
+import { isChapterPathInProject, normalizePath } from "@/lib/path-utils"
 import { countChapterBodyWords } from "@/lib/chapter-word-count"
 import { flattenMdFiles } from "@/lib/novel/chapter-utils"
 import { runUserMemoryMaintenance } from "@/lib/user-memory/maintenance"
+import { initializeProjectContextCache } from "@/lib/context-hub/context-hub"
 
 function App() {
   const project = useWikiStore((s) => s.project)
@@ -66,46 +69,26 @@ function App() {
 
     try {
       const savedChat = await loadChatHistory(proj.path)
-      if (!isCurrentProject(proj)) return
-      useChatStore.getState().setLoadedRunStates(savedChat.runStates)
-      if (savedChat.conversations.length > 0) {
-        useChatStore.getState().setConversations(savedChat.conversations)
-        useChatStore.getState().setMessages(savedChat.messages)
-        const sorted = [...savedChat.conversations].sort((a, b) => b.updatedAt - a.updatedAt)
-        if (sorted[0]) {
-          useChatStore.getState().setActiveConversation(sorted[0].id)
+      if (isCurrentProject(proj)) {
+        useChatStore.getState().setLoadedRunStates(savedChat.runStates)
+        if (savedChat.conversations.length > 0) {
+          useChatStore.getState().setConversations(savedChat.conversations)
+          useChatStore.getState().setMessages(savedChat.messages)
+          const sorted = [...savedChat.conversations].sort((a, b) => b.updatedAt - a.updatedAt)
+          if (sorted[0]) {
+            useChatStore.getState().setActiveConversation(sorted[0].id)
+          }
         }
       }
     } catch (err) {
       console.warn("[startup] 加载聊天历史失败:", err)
     }
-  }
 
-  async function hydrateScheduledImportAfterOpen(proj: WikiProject): Promise<void> {
     try {
-      const savedScheduledImport = await loadScheduledImportConfig(proj.path)
       if (!isCurrentProject(proj)) return
-      if (savedScheduledImport) {
-        let path = savedScheduledImport.path
-        if (path && !path.startsWith("/") && !path.match(/^[a-zA-Z]:[/\\]/)) {
-          path = `${proj.path}/${path}`
-        }
-        useWikiStore.getState().setScheduledImportConfig({
-          ...savedScheduledImport,
-          path,
-        })
-      }
-
-      if (!isTauri()) return
-      const scheduledImportConfig = useWikiStore.getState().scheduledImportConfig
-      if (!isCurrentProject(proj)) return
-      if (scheduledImportConfig.enabled && scheduledImportConfig.path && scheduledImportConfig.interval > 0) {
-        const { startScheduledImport } = await import("@/lib/scheduled-import")
-        if (!isCurrentProject(proj)) return
-        startScheduledImport(proj, scheduledImportConfig)
-      }
+      await useOutlineChatStore.getState().loadFromDisk()
     } catch (err) {
-      console.warn("[startup] 加载定时导入配置失败:", err)
+      console.warn("[startup] 加载大纲 AI 对话历史失败:", err)
     }
   }
 
@@ -133,28 +116,27 @@ function App() {
     if (!isCurrentProject(proj)) return
 
     try {
-      const { startProjectFileSync, stopProjectFileSync } = await import("@/lib/project-file-sync")
-      const config = await loadSourceWatchConfig(proj.id, proj.path)
-      if (!isCurrentProject(proj)) return
-      useWikiStore.getState().setSourceWatchConfig(config)
-      if (config.enabled) {
-        startProjectFileSync(proj, config).catch((err) =>
-          console.error("启动项目文件同步失败:", err)
-        )
-      } else {
-        stopProjectFileSync().catch(() => {})
-      }
+      const {
+        restoreForeshadowingCleanupQueue,
+      } = await import("@/lib/foreshadowing-cleanup-queue")
+      await restoreForeshadowingCleanupQueue(proj.id, proj.path)
     } catch (err) {
-      console.error("配置项目文件同步失败:", err)
+      console.error("恢复伏笔清理队列失败:", err)
     }
   }
 
   async function hydrateDeferredProjectState(proj: WikiProject): Promise<void> {
     await hydrateProjectBackgroundServices(proj)
     if (!isCurrentProject(proj)) return
-    await hydrateScheduledImportAfterOpen(proj)
-    if (!isCurrentProject(proj)) return
     await hydrateProjectSideStores(proj)
+    if (!isCurrentProject(proj)) return
+    // v3 新增：加载技能收藏（全局存储，但需 project path 用于 originProjectPath 标记）
+    try {
+      const { useFavoriteSkillStore } = await import("@/stores/favorite-skill-store")
+      await useFavoriteSkillStore.getState().load(proj.path)
+    } catch (err) {
+      console.warn("[startup] 加载技能收藏失败:", err)
+    }
   }
 
   useEffect(() => {
@@ -193,6 +175,9 @@ function App() {
 
           // 阻止窗口立即关闭，等待保存完成
           event.preventDefault()
+
+          // LLM 模型配置走 app-state 防抖写入；关窗前必须立刻 flush，否则自定义模型会丢失。
+          await flushAppState().catch((err) => console.error("关闭前保存应用配置失败:", err))
 
           // 关闭前执行最终保存，防止丢失最后几秒的数据
           const project = useWikiStore.getState().project
@@ -256,6 +241,14 @@ function App() {
           useWikiStore.getState().setAiChatModel(savedAiChatModel)
         }
         await initializeAiOutlineModelFromStorage()
+        const savedAiWorkflowMode = await loadAiWorkflowMode()
+        if (savedAiWorkflowMode) {
+          useWikiStore.getState().setAiWorkflowMode(savedAiWorkflowMode)
+        }
+        const savedOutlineWorkflowMode = await loadOutlineWorkflowMode()
+        if (savedOutlineWorkflowMode) {
+          useWikiStore.getState().setOutlineWorkflowMode(savedOutlineWorkflowMode)
+        }
         const savedDefaultLlmModel = await loadDefaultLlmModel()
         if (savedDefaultLlmModel) {
           useWikiStore.getState().setDefaultLlmModel(savedDefaultLlmModel)
@@ -274,7 +267,7 @@ function App() {
           // `llmConfig` snapshot from a previous launch would keep the
           // old value. Overrides still win, so an explicit user choice
           // is preserved.
-          const preset = LLM_PRESETS.find((p) => p.id === savedActivePreset)
+          const preset = findLlmPresetById(savedActivePreset)
           if (preset) {
             const currentFallback = useWikiStore.getState().llmConfig
             const override = (savedProviderConfigs ?? {})[savedActivePreset]
@@ -289,6 +282,10 @@ function App() {
         }
         const savedMcpConfig = await loadMcpConfig()
         useWikiStore.getState().setMcpConfig(savedMcpConfig)
+        const savedSearchApiConfig = await loadSearchApiConfig()
+        if (savedSearchApiConfig) {
+          useWikiStore.getState().setSearchApiConfig(savedSearchApiConfig)
+        }
         const savedProxy = await loadProxyConfig()
         if (savedProxy) {
           useWikiStore.getState().setProxyConfig(savedProxy)
@@ -385,6 +382,7 @@ function App() {
 
   async function handleProjectOpened(proj: WikiProject) {
     await resetProjectState()
+    await initializeProjectContextCache(proj.path)
 
     setProject(proj)
     useWikiStore.getState().clearTransientTaskState()
@@ -399,6 +397,7 @@ function App() {
       useWikiStore.getState().setRevisionFeedbackWindowConfig(projectRevisionFeedbackWindowConfig)
     }
     setSelectedFile(null)
+    useWikiStore.getState().setFileContent("")
     setActiveView("wiki")
     useWikiStore.getState().setScheduledImportConfig({
       enabled: false,
@@ -409,17 +408,18 @@ function App() {
     useWikiStore.getState().bumpDataVersion()
     await saveLastProject(proj)
 
-    // 自动打开最后阅读的章节和AI会话窗口
+    // 自动打开最后阅读的章节和AI会话窗口（必须属于当前项目，避免跨书残留）
     try {
       if (isCurrentProject(proj)) {
-        const lastChapterPath = await loadLastReadChapter()
-        if (isCurrentProject(proj) && lastChapterPath) {
-          const normalizedPath = lastChapterPath.replace(/\\/g, "/")
-          if (normalizedPath.includes("/wiki/chapters/")) {
-            const exists = await fileExists(lastChapterPath)
-            if (exists && isCurrentProject(proj)) {
-              setSelectedFile(lastChapterPath)
-            }
+        const lastChapterPath = await loadLastReadChapter(proj.id)
+        if (
+          isCurrentProject(proj) &&
+          lastChapterPath &&
+          isChapterPathInProject(lastChapterPath, proj.path)
+        ) {
+          const exists = await fileExists(lastChapterPath)
+          if (exists && isCurrentProject(proj)) {
+            setSelectedFile(lastChapterPath)
           }
         }
       }
@@ -455,24 +455,13 @@ function App() {
   }
 
   async function handleSwitchProject() {
-    // Stop scheduled import before switching projects
-    import("@/lib/scheduled-import").then(({ stopScheduledImport }) => {
-      stopScheduledImport()
-    }).catch(() => {})
-
-    // Save current project's scheduled import config before clearing
-    const currentProject = useWikiStore.getState().project
-    if (currentProject) {
-      const currentConfig = useWikiStore.getState().scheduledImportConfig
-      saveScheduledImportConfig(currentProject.path, currentConfig).catch(() => {})
-    }
-
     // Clear all per-project state BEFORE flipping back to the welcome screen
     // so old data cannot leak in via any async render pass.
     await resetProjectState()
     setProject(null)
     setFileTree([])
     setSelectedFile(null)
+    useWikiStore.getState().setFileContent("")
   }
 
   if (loading) {

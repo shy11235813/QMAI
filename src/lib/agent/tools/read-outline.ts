@@ -61,19 +61,24 @@ export function createReadOutlineTool(
 ): Tool {
   return {
     name: "read_outline",
-    description: "读取指定大纲文件的完整内容。参数 path 为大纲文件的完整路径，或 name 为大纲名称。",
+    description: "读取指定大纲文件的完整内容。参数 path 可为大纲目录内的完整路径或相对路径，或用 name 指定大纲名称。",
     category: "read",
     parameters: {
       name: { type: "string", description: "大纲名称" },
-      path: { type: "string", description: "大纲文件完整路径（可选，与 name 二选一）" },
+      path: { type: "string", description: "大纲文件完整路径或相对大纲目录的路径（可选，与 name 二选一）" },
     },
     execute: async (params) => {
       const result = await readMarkdownResource(outlinesDir, params, "大纲", readTextFile)
+      // Directory listings and successful reads keep params.path / content as-is.
       if (!result.startsWith("错误：无法读取大纲")) return result
 
-      const name = typeof params.name === "string" ? params.name : ""
-      const path = typeof params.path === "string" ? params.path : ""
-      const broadOutlineRequest = /大纲|outline/i.test(`${name} ${path}`)
+      const name = typeof params.name === "string" ? params.name.trim() : ""
+      const path = typeof params.path === "string" ? params.path.trim() : ""
+      // Only the broad "给我大纲/outline" request falls back to snapshots.
+      // Paths like 大纲/章纲 must NOT match just because they contain 大纲 —
+      // that previously turned folder clicks into snapshot citations.
+      const broadOutlineRequest = /^(大纲|outline)s?$/i.test(name)
+        || /^(大纲|outline)s?$/i.test(path)
       if (!broadOutlineRequest) return result
 
       return (await readOutlineSnapshots(outlinesDir, readTextFile)) ?? result

@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest"
 import {
   DEFAULT_AI_WORKFLOW_MODE,
+  DEFAULT_OUTLINE_WORKFLOW_MODE,
   getWorkflowModeLabel,
   resolveAiWorkflowMode,
+  resolveOutlineWorkflowMode,
   type AiWorkflowMode,
 } from "./workflow-mode"
 
@@ -11,9 +13,15 @@ describe("workflow mode", () => {
     expect(DEFAULT_AI_WORKFLOW_MODE).toBe("standard")
   })
 
-  it("maps the legacy deep chapter toggle to the new workflow mode", () => {
-    expect(resolveAiWorkflowMode(false)).toBe("standard")
-    expect(resolveAiWorkflowMode(true)).toBe("strict")
+  it("defaults nullish values to the standard workflow mode", () => {
+    expect(resolveAiWorkflowMode(null)).toBe("standard")
+    expect(resolveAiWorkflowMode(undefined)).toBe("standard")
+  })
+
+  it("defaults invalid values to the standard workflow mode", () => {
+    expect(resolveAiWorkflowMode("normal")).toBe("standard")
+    expect(resolveAiWorkflowMode("")).toBe("standard")
+    expect(resolveAiWorkflowMode(1)).toBe("standard")
   })
 
   it("accepts explicit active workflow modes without changing them", () => {
@@ -26,5 +34,17 @@ describe("workflow mode", () => {
     expect(getWorkflowModeLabel("fast")).toBe("快速")
     expect(getWorkflowModeLabel("standard")).toBe("标准")
     expect(getWorkflowModeLabel("strict")).toBe("严格")
+  })
+
+  it("keeps the default outline workflow mode at standard", () => {
+    expect(DEFAULT_OUTLINE_WORKFLOW_MODE).toBe("standard")
+  })
+
+  it("maps outline workflow mode to fast or standard only", () => {
+    expect(resolveOutlineWorkflowMode("fast")).toBe("fast")
+    expect(resolveOutlineWorkflowMode("standard")).toBe("standard")
+    expect(resolveOutlineWorkflowMode("strict")).toBe("standard")
+    expect(resolveOutlineWorkflowMode(null)).toBe("standard")
+    expect(resolveOutlineWorkflowMode(undefined)).toBe("standard")
   })
 })

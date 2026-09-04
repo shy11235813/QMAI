@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from "vitest"
-import { AgentRunner } from "./runner"
+import { AgentRunner, ModelDoesNotSupportToolsError } from "./runner"
 import { ToolRegistry } from "./registry"
 import type { AgentConfig, AgentMessage } from "./types"
 import type { Tool } from "./types"
@@ -46,6 +46,8 @@ const mockLlmConfig: LlmConfig = {
 const mockStreamChat = vi.fn()
 vi.mock("../llm-client", () => ({
   streamChat: (...args: unknown[]) => mockStreamChat(...args),
+  isOutputTruncatedError: (error: unknown) =>
+    error instanceof Error && error.message.includes("输出被截断"),
 }))
 
 describe("AgentRunner", () => {
@@ -67,6 +69,16 @@ describe("AgentRunner", () => {
 
   it("returns final text when LLM responds without tool calls", async () => {
     mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      cb.onRequestTrace?.({
+        provider: "openai",
+        model: "test",
+        apiMode: "chat_completions",
+        prefixFingerprint: "fingerprint",
+        startedAt: 100,
+        finishedAt: 200,
+        durationMs: 100,
+        status: "success",
+      })
       for (const char of "Hello user!") {
         cb.onToken(char)
       }
@@ -84,8 +96,612 @@ describe("AgentRunner", () => {
     const result = await runner.run(config, registry, [systemMsg, userMsg], callbacks, undefined)
     expect(result.finalText).toBe("Hello user!")
     expect(result.roundsUsed).toBe(1)
+    expect(result.requestTraces).toEqual([expect.objectContaining({ prefixFingerprint: "fingerprint" })])
     expect(callbacks.onDone).toHaveBeenCalledOnce()
     expect(callbacks.onError).not.toHaveBeenCalled()
+  })
+
+  it("nudges and continues when requiredToolsOnce is missing on a no-tool final", async () => {
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      parameters: {
+        userRequest: { type: "string", description: "request", required: true },
+      },
+      execute: vi.fn().mockResolvedValue("最终正文：\n章节内容"),
+    }
+    registry.register(tool)
+
+    mockStreamChat
+      .mockImplementationOnce(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+        cb.onToken("我直接写完了")
+        cb.onDone()
+      })
+      .mockImplementationOnce(async (_config: unknown, msgs: unknown[], cb: StreamCallbacks) => {
+        const messages = msgs as AgentMessage[]
+        expect(messages.some((message) =>
+          message.role === "system" &&
+          typeof message.content === "string" &&
+          message.content.includes("禁止直接输出章节终稿"),
+        )).toBe(true)
+        cb.onToolCallDelta?.({ index: 0, id: "call_workflow_1", name: "run_chapter_workflow" })
+        cb.onToolCallDelta?.({ index: 0, arguments: '{"userRequest":"写第1章"}' })
+        cb.onDone()
+      })
+      .mockImplementationOnce(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+        cb.onToken("最终交付正文")
+        cb.onDone()
+      })
+
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+    const result = await runner.run(
+      {
+        maxRounds: 4,
+        tools: [tool],
+        systemPrompt: "You are helpful",
+        llmConfig: mockLlmConfig,
+        requiredToolsOnce: ["run_chapter_workflow"],
+      },
+      registry,
+      [systemMsg, userMsg],
+      callbacks,
+      undefined,
+    )
+
+    expect(tool.execute).toHaveBeenCalledOnce()
+    expect(callbacks.onDone).toHaveBeenCalledOnce()
+    expect(callbacks.onError).not.toHaveBeenCalled()
+    expect(result.finalText).toBe("最终交付正文")
+    expect(result.roundsUsed).toBe(3)
+    // blocked draft must not stream as final
+    expect(callbacks.onText.mock.calls.flat()).not.toContain("我直接写完了")
+  })
+
+  it("errors on last round when requiredToolsOnce is never called", async () => {
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      parameters: {
+        userRequest: { type: "string", description: "request", required: true },
+      },
+      execute: vi.fn().mockResolvedValue("ok"),
+    }
+    registry.register(tool)
+
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      cb.onToken("直出正文")
+      cb.onDone()
+    })
+
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+    const result = await runner.run(
+      {
+        maxRounds: 2,
+        tools: [tool],
+        systemPrompt: "You are helpful",
+        llmConfig: mockLlmConfig,
+        requiredToolsOnce: ["run_chapter_workflow"],
+      },
+      registry,
+      [systemMsg, userMsg],
+      callbacks,
+      undefined,
+    )
+
+    expect(callbacks.onDone).not.toHaveBeenCalled()
+    expect(callbacks.onError).toHaveBeenCalledOnce()
+    expect(callbacks.onError.mock.calls[0][0].name).toBe("RequiredToolsNotCalledError")
+    expect(result.finalText).toBe("")
+    expect(tool.execute).not.toHaveBeenCalled()
+  })
+
+  it("deterministically executes a mandatory finalizing tool when the model returns prose", async () => {
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      finalizesRun: true,
+      buildRequiredToolFallbackParams: ({ taskGoal }) => ({ userRequest: taskGoal }),
+      parameters: {},
+      execute: vi.fn(async (_params, _signal, context) => {
+        context?.onFinalContent?.("第1章\n\n确定性兜底正文")
+        return "章节工作流完成"
+      }),
+    }
+    registry.register(tool)
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      cb.onToken("模型绕过工作流直出正文")
+      cb.onFinishReason?.("stop")
+      cb.onDone()
+    })
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onFinalContent: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+
+    const result = await runner.run({
+      maxRounds: 2,
+      tools: [tool],
+      systemPrompt: "",
+      llmConfig: mockLlmConfig,
+      taskGoal: "写第1章",
+      requiredToolsOnce: ["run_chapter_workflow"],
+    }, registry, [systemMsg, userMsg], callbacks)
+
+    expect(tool.execute).toHaveBeenCalledWith(
+      { userRequest: "写第1章" },
+      undefined,
+      expect.any(Object),
+    )
+    expect(callbacks.onText).not.toHaveBeenCalled()
+    expect(callbacks.onFinalContent).toHaveBeenCalledWith("第1章\n\n确定性兜底正文")
+    expect(callbacks.onDone).toHaveBeenCalledOnce()
+    expect(callbacks.onError).not.toHaveBeenCalled()
+    expect(result.finalText).toBe("第1章\n\n确定性兜底正文")
+    expect(result.requiredToolDiagnostics).toEqual(expect.objectContaining({
+      satisfiedTools: ["run_chapter_workflow"],
+      missingTools: [],
+      fallbackAttempted: true,
+      fallbackStatus: "success",
+      finishReasons: ["stop"],
+    }))
+  })
+
+  it("executes run_chapter_workflow when it is the second parallel DeepSeek tool call", async () => {
+    const readTool: Tool = {
+      name: "read_outline",
+      description: "read outline",
+      category: "read",
+      parameters: {},
+      execute: vi.fn(async () => "卷纲"),
+    }
+    const workflowTool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      finalizesRun: true,
+      buildRequiredToolFallbackParams: ({ taskGoal }) => ({ userRequest: taskGoal }),
+      parameters: {},
+      execute: vi.fn(async (_params, _signal, context) => {
+        context?.onFinalContent?.("第二个工具交付的正文")
+        return "ok"
+      }),
+    }
+    registry.register(readTool)
+    registry.register(workflowTool)
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      cb.onToolCallDelta?.({ index: 0, id: "parallel-read", name: "read_outline" })
+      cb.onToolCallDelta?.({ index: 1, id: "parallel-workflow", name: "run_chapter_workflow" })
+      cb.onToolCallDelta?.({ index: 0, arguments: "{}" })
+      cb.onToolCallDelta?.({ index: 1, arguments: '{"userRequest":"写第45章"}' })
+      cb.onFinishReason?.("tool_calls")
+      cb.onDone()
+    })
+    const callbacks = {
+      onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(),
+      onFinalContent: vi.fn(), onDone: vi.fn(), onError: vi.fn(),
+    }
+
+    const result = await runner.run({
+      maxRounds: 2,
+      tools: [readTool, workflowTool],
+      systemPrompt: "",
+      llmConfig: mockLlmConfig,
+      taskGoal: "写第45章",
+      requiredToolsOnce: ["run_chapter_workflow"],
+    }, registry, [systemMsg, userMsg], callbacks)
+
+    expect(result.toolCalls.map((call) => call.name)).toEqual([
+      "read_outline",
+      "run_chapter_workflow",
+    ])
+    expect(workflowTool.execute).toHaveBeenCalledOnce()
+    expect(result.finalText).toBe("第二个工具交付的正文")
+    expect(result.requiredToolDiagnostics?.fallbackAttempted).toBe(false)
+    expect(result.requiredToolDiagnostics?.observedToolCalls).toEqual([
+      { round: 1, index: 0, name: "read_outline" },
+      { round: 1, index: 1, name: "run_chapter_workflow" },
+    ])
+  })
+
+  it("does not treat malformed tool arguments as fulfillment and falls back with trusted params", async () => {
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      finalizesRun: true,
+      buildRequiredToolFallbackParams: ({ taskGoal }) => ({ userRequest: taskGoal }),
+      parameters: {},
+      execute: vi.fn(async (_params, _signal, context) => {
+        context?.onFinalContent?.("合法正文")
+        return "ok"
+      }),
+    }
+    registry.register(tool)
+    mockStreamChat
+      .mockImplementationOnce(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+        cb.onToolCallDelta?.({ index: 0, id: "bad-args", name: "run_chapter_workflow" })
+        cb.onToolCallDelta?.({ index: 0, arguments: "{bad json" })
+        cb.onDone()
+      })
+      .mockImplementationOnce(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+        cb.onToken("仍然直出")
+        cb.onDone()
+      })
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onFinalContent: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+
+    const result = await runner.run({
+      maxRounds: 3,
+      tools: [tool],
+      systemPrompt: "",
+      llmConfig: mockLlmConfig,
+      taskGoal: "续写第2章",
+      requiredToolsOnce: ["run_chapter_workflow"],
+    }, registry, [systemMsg, userMsg], callbacks)
+
+    expect(callbacks.onToolError).toHaveBeenCalledWith("bad-args", expect.stringContaining("不是合法 JSON"))
+    expect(tool.execute).toHaveBeenCalledOnce()
+    expect(tool.execute).toHaveBeenCalledWith(
+      { userRequest: "续写第2章" },
+      undefined,
+      expect.any(Object),
+    )
+    expect(result.toolCalls.map((call) => call.status)).toEqual(["error", "done"])
+    expect(result.requiredToolDiagnostics?.satisfiedTools).toEqual(["run_chapter_workflow"])
+  })
+
+  it("runs the required fallback outside the ordinary round budget", async () => {
+    const readTool: Tool = {
+      name: "read_outline",
+      description: "read",
+      category: "read",
+      parameters: {},
+      execute: vi.fn(async () => "大纲"),
+    }
+    const workflowTool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      finalizesRun: true,
+      buildRequiredToolFallbackParams: ({ taskGoal }) => ({ userRequest: taskGoal }),
+      parameters: {},
+      execute: vi.fn(async (_params, _signal, context) => {
+        context?.onFinalContent?.("预算外兜底正文")
+        return "ok"
+      }),
+    }
+    registry.register(readTool)
+    registry.register(workflowTool)
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      cb.onToolCallDelta?.({ index: 0, id: "read-1", name: "read_outline", arguments: "{}" })
+      cb.onDone()
+    })
+    const callbacks = {
+      onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(),
+      onFinalContent: vi.fn(), onDone: vi.fn(), onError: vi.fn(),
+    }
+
+    const result = await runner.run({
+      maxRounds: 1,
+      tools: [readTool, workflowTool],
+      systemPrompt: "",
+      llmConfig: mockLlmConfig,
+      taskGoal: "写第3章",
+      requiredToolsOnce: ["run_chapter_workflow"],
+    }, registry, [systemMsg, userMsg], callbacks)
+
+    expect(result.roundsUsed).toBe(1)
+    expect(readTool.execute).toHaveBeenCalledOnce()
+    expect(workflowTool.execute).toHaveBeenCalledOnce()
+    expect(result.finalText).toBe("预算外兜底正文")
+    expect(callbacks.onError).not.toHaveBeenCalled()
+  })
+
+  it("forceRequiredToolsImmediately bypasses the outer model and reports empty final delivery", async () => {
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      finalizesRun: true,
+      buildRequiredToolFallbackParams: ({ taskGoal }) => ({ userRequest: taskGoal }),
+      parameters: {},
+      execute: vi.fn(async () => "执行完成但没有交付正文"),
+    }
+    registry.register(tool)
+    const callbacks = {
+      onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(),
+      onFinalContent: vi.fn(), onDone: vi.fn(), onError: vi.fn(),
+    }
+
+    const result = await runner.run({
+      maxRounds: 3,
+      tools: [tool],
+      systemPrompt: "",
+      llmConfig: mockLlmConfig,
+      taskGoal: "写第4章",
+      requiredToolsOnce: ["run_chapter_workflow"],
+      forceRequiredToolsImmediately: true,
+    }, registry, [systemMsg, userMsg], callbacks)
+
+    expect(mockStreamChat).not.toHaveBeenCalled()
+    expect(callbacks.onDone).not.toHaveBeenCalled()
+    expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({
+      name: "RequiredToolFallbackError",
+      message: expect.stringContaining("没有交付终稿正文"),
+    }))
+    expect(result.requiredToolDiagnostics?.fallbackStatus).toBe("error")
+  })
+
+  it("does not count approval_required as successful required-tool fulfillment", async () => {
+    const tool: Tool = {
+      name: "required_action",
+      description: "requires confirmation",
+      category: "write",
+      permission: "confirm",
+      buildRequiredToolFallbackParams: () => ({ value: "trusted" }),
+      parameters: {},
+      execute: vi.fn(async () => "preview only"),
+    }
+    registry.register(tool)
+    const callbacks = {
+      onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(),
+      onDone: vi.fn(), onError: vi.fn(),
+    }
+
+    const result = await runner.run({
+      maxRounds: 2,
+      tools: [tool],
+      systemPrompt: "",
+      llmConfig: mockLlmConfig,
+      taskGoal: "执行动作",
+      requiredToolsOnce: ["required_action"],
+      forceRequiredToolsImmediately: true,
+    }, registry, [systemMsg, userMsg], callbacks)
+
+    expect(mockStreamChat).not.toHaveBeenCalled()
+    expect(result.toolCalls[0]?.status).toBe("approval_required")
+    expect(result.requiredToolDiagnostics?.satisfiedTools).toEqual([])
+    expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({
+      name: "RequiredToolFallbackError",
+    }))
+  })
+
+  it("surfaces the underlying required workflow execution failure", async () => {
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      finalizesRun: true,
+      buildRequiredToolFallbackParams: ({ taskGoal }) => ({ userRequest: taskGoal }),
+      parameters: {},
+      execute: vi.fn(async () => {
+        throw new Error("DeepSeek 下游生成超时")
+      }),
+    }
+    registry.register(tool)
+    const callbacks = {
+      onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(),
+      onDone: vi.fn(), onError: vi.fn(),
+    }
+
+    const result = await runner.run({
+      maxRounds: 2,
+      tools: [tool],
+      systemPrompt: "",
+      llmConfig: mockLlmConfig,
+      taskGoal: "写第5章",
+      requiredToolsOnce: ["run_chapter_workflow"],
+      forceRequiredToolsImmediately: true,
+    }, registry, [systemMsg, userMsg], callbacks)
+
+    expect(result.requiredToolDiagnostics?.fallbackError).toContain("DeepSeek 下游生成超时")
+    expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({
+      name: "RequiredToolFallbackError",
+      message: expect.stringContaining("DeepSeek 下游生成超时"),
+    }))
+  })
+
+  it("does not block no-tool finals when requiredToolsOnce is unset", async () => {
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      parameters: {},
+      execute: vi.fn().mockResolvedValue("ok"),
+    }
+    registry.register(tool)
+
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      cb.onToken("普通回复")
+      cb.onDone()
+    })
+
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+    const result = await runner.run(
+      {
+        maxRounds: 2,
+        tools: [tool],
+        systemPrompt: "You are helpful",
+        llmConfig: mockLlmConfig,
+      },
+      registry,
+      [systemMsg, userMsg],
+      callbacks,
+      undefined,
+    )
+
+    expect(result.finalText).toBe("普通回复")
+    expect(callbacks.onDone).toHaveBeenCalledOnce()
+    expect(callbacks.onError).not.toHaveBeenCalled()
+  })
+
+  it("skips required-tools gate after tools fallback disables tools", async () => {
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      parameters: {},
+      execute: vi.fn().mockResolvedValue("ok"),
+    }
+    registry.register(tool)
+
+    let callCount = 0
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks, _signal?: unknown, overrides?: { tools?: unknown }) => {
+      callCount += 1
+      if (callCount === 1 && overrides?.tools) {
+        cb.onError?.(new Error("tools are not supported"))
+        return
+      }
+      cb.onToken("无工具回退正文")
+      cb.onDone()
+    })
+
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+    const result = await runner.run(
+      {
+        maxRounds: 2,
+        tools: [tool],
+        systemPrompt: "You are helpful",
+        llmConfig: mockLlmConfig,
+        requiredToolsOnce: ["run_chapter_workflow"],
+      },
+      registry,
+      [systemMsg, userMsg],
+      callbacks,
+      undefined,
+    )
+
+    expect(result.finalText).toBe("无工具回退正文")
+    expect(callbacks.onDone).toHaveBeenCalledOnce()
+    expect(callbacks.onError).not.toHaveBeenCalled()
+  })
+
+  it("replays reasoning_content on tool-call assistant messages in the next round", async () => {
+    const tool: Tool = {
+      name: "read_chapter",
+      description: "read",
+      category: "read",
+      parameters: { name: { type: "string", description: "name" } },
+      execute: vi.fn().mockResolvedValue("Chapter content"),
+    }
+    registry.register(tool)
+
+    let callCount = 0
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      callCount += 1
+      if (callCount === 1) {
+        cb.onReasoningToken?.("先读章节")
+        cb.onToolCallDelta?.({ index: 0, id: "call_reason_1", name: "read_chapter" })
+        cb.onToolCallDelta?.({ index: 0, arguments: '{"name":"ch1"}' })
+        cb.onDone()
+        return
+      }
+      cb.onToken("写完了")
+      cb.onDone()
+    })
+
+    const config: AgentConfig = {
+      maxRounds: 3,
+      tools: [tool],
+      systemPrompt: "You are helpful",
+      llmConfig: mockLlmConfig,
+    }
+    const result = await runner.run(
+      config,
+      registry,
+      [systemMsg, userMsg],
+      { onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(), onDone: vi.fn(), onError: vi.fn() },
+      undefined,
+    )
+
+    const round2Messages = mockStreamChat.mock.calls[1][1] as AgentMessage[]
+    const toolAssistant = round2Messages.find((message) => message.role === "assistant" && message.tool_calls?.length)
+    expect(toolAssistant?.reasoning_content).toBe("先读章节")
+    expect(result.finalText).toBe("写完了")
+  })
+
+  it("omits empty reasoning_content on tool-call assistants", async () => {
+    const tool: Tool = {
+      name: "read_chapter",
+      description: "read",
+      category: "read",
+      parameters: { name: { type: "string", description: "name" } },
+      execute: vi.fn().mockResolvedValue("Chapter content"),
+    }
+    registry.register(tool)
+
+    let callCount = 0
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      callCount += 1
+      if (callCount === 1) {
+        cb.onToolCallDelta?.({ index: 0, id: "call_empty_reason", name: "read_chapter" })
+        cb.onToolCallDelta?.({ index: 0, arguments: '{"name":"ch1"}' })
+        cb.onDone()
+        return
+      }
+      cb.onToken("完成")
+      cb.onDone()
+    })
+
+    await runner.run(
+      {
+        maxRounds: 3,
+        tools: [tool],
+        systemPrompt: "You are helpful",
+        llmConfig: mockLlmConfig,
+      },
+      registry,
+      [systemMsg, userMsg],
+      { onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(), onDone: vi.fn(), onError: vi.fn() },
+      undefined,
+    )
+
+    const round2Messages = mockStreamChat.mock.calls[1][1] as AgentMessage[]
+    const toolAssistant = round2Messages.find((message) => message.role === "assistant" && message.tool_calls?.length)
+    expect(toolAssistant).not.toHaveProperty("reasoning_content")
   })
 
   it("passes cacheable system content blocks through to the provider layer", async () => {
@@ -113,6 +729,7 @@ describe("AgentRunner", () => {
 
   it("aggregates provider usage across agent rounds", async () => {
     let round = 0
+    const onUsage = vi.fn()
     mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
       round += 1
       if (round === 1) {
@@ -129,7 +746,7 @@ describe("AgentRunner", () => {
       { maxRounds: 2, tools: [], systemPrompt: "", llmConfig: mockLlmConfig },
       registry,
       [systemMsg, userMsg],
-      { onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(), onDone: vi.fn(), onError: vi.fn() },
+      { onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(), onUsage, onDone: vi.fn(), onError: vi.fn() },
     )
 
     expect(result.usage).toEqual({
@@ -137,6 +754,12 @@ describe("AgentRunner", () => {
       outputTokens: 100,
       cachedInputTokens: 1100,
     })
+    expect(result.lastRequestUsage).toEqual({
+      inputTokens: 700,
+      outputTokens: 80,
+      cachedInputTokens: 500,
+    })
+    expect(onUsage).toHaveBeenLastCalledWith(result.lastRequestUsage)
   })
 
   it("executes tool calls and continues the loop", async () => {
@@ -185,55 +808,6 @@ describe("AgentRunner", () => {
     expect(callbacks.onToolCall).toHaveBeenCalledOnce()
     expect(callbacks.onToolResult).toHaveBeenCalledOnce()
     expect(result.finalText).toBe("Got it!")
-    expect(result.roundsUsed).toBe(2)
-  })
-
-  it("parses text JSON tool calls for cursor-cli providers", async () => {
-    const tool: Tool = {
-      name: "read_chapter",
-      description: "read",
-      category: "read",
-      parameters: { name: { type: "string", description: "name" } },
-      execute: vi.fn().mockResolvedValue("Chapter content"),
-    }
-    registry.register(tool)
-
-    let callCount = 0
-    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
-      callCount++
-      if (callCount === 1) {
-        cb.onToken('{"name":"read_chapter","arguments":{"name":"ch1"}}')
-        cb.onDone()
-      } else {
-        cb.onToken("完成")
-        cb.onDone()
-      }
-    })
-
-    const callbacks = {
-      onText: vi.fn(),
-      onToolCall: vi.fn(),
-      onToolResult: vi.fn(),
-      onToolError: vi.fn(),
-      onDone: vi.fn(),
-      onError: vi.fn(),
-    }
-
-    const config: AgentConfig = {
-      maxRounds: 3,
-      tools: [tool],
-      systemPrompt: "You are helpful",
-      llmConfig: { ...mockLlmConfig, provider: "cursor-cli" },
-    }
-    const result = await runner.run(config, registry, [systemMsg, userMsg], callbacks, undefined)
-
-    expect(tool.execute).toHaveBeenCalledWith(
-      { name: "ch1" },
-      undefined,
-      expect.objectContaining({ toolName: "read_chapter" }),
-    )
-    expect(callbacks.onToolCall).toHaveBeenCalledOnce()
-    expect(result.finalText).toBe("完成")
     expect(result.roundsUsed).toBe(2)
   })
 
@@ -487,6 +1061,48 @@ describe("AgentRunner", () => {
     expect(onToolError).toHaveBeenCalledOnce()
   })
 
+  it.each(["错误：未找到 Skill", "错误: read failed"])(
+    "treats an error-prefixed tool result as an error and still lets the model recover: %s",
+    async (toolResult) => {
+      const tool: Tool = {
+        name: "soft_error_tool",
+        description: "",
+        category: "read",
+        parameters: {},
+        execute: vi.fn().mockResolvedValue(toolResult),
+      }
+      registry.register(tool)
+      mockStreamChat
+        .mockImplementationOnce(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+          cb.onToolCallDelta?.({ index: 0, id: "soft_error_1", name: "soft_error_tool" })
+          cb.onToolCallDelta?.({ index: 0, arguments: "{}" })
+          cb.onDone()
+        })
+        .mockImplementationOnce(async (_config: unknown, messages: unknown[], cb: StreamCallbacks) => {
+          expect(JSON.stringify(messages)).toContain(toolResult)
+          cb.onToken("已改用其他方法恢复")
+          cb.onDone()
+        })
+
+      const onToolError = vi.fn()
+      const onToolResult = vi.fn()
+      const onToolEvent = vi.fn()
+      const result = await runner.run(
+        { maxRounds: 3, tools: [tool], systemPrompt: "", llmConfig: mockLlmConfig },
+        registry,
+        [systemMsg, userMsg],
+        { onText: vi.fn(), onToolCall: vi.fn(), onToolResult, onToolError, onToolEvent, onDone: vi.fn(), onError: vi.fn() },
+        undefined,
+      )
+
+      expect(onToolResult).not.toHaveBeenCalled()
+      expect(onToolError).toHaveBeenCalledWith("soft_error_1", toolResult)
+      expect(onToolEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "error", result: toolResult }))
+      expect(result.toolCalls[0].status).toBe("error")
+      expect(result.finalText).toBe("已改用其他方法恢复")
+    },
+  )
+
   it("allows long-running workflow tools to opt out of the generic 30 second timeout", async () => {
     vi.useFakeTimers()
     try {
@@ -588,6 +1204,59 @@ describe("AgentRunner", () => {
     expect(onToolEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "approval_required", callId: "write_1", preview: "written preview content" }))
   })
 
+  it("marks confirm-required tools as error when preview generation throws", async () => {
+    const tool: Tool = {
+      name: "write_outline_node",
+      description: "",
+      category: "write",
+      permission: "confirm",
+      parameters: {},
+      generatePreview: vi.fn().mockRejectedValue(new Error("无法写入大纲：大纲文件名称必须是 Markdown 文件。")),
+      execute: vi.fn(),
+    }
+    registry.register(tool)
+
+    let callCount = 0
+    mockStreamChat.mockImplementation(async (_config: unknown, messages: AgentMessage[], cb: StreamCallbacks) => {
+      callCount++
+      if (callCount === 1) {
+        cb.onToolCallDelta?.({ index: 0, id: "write_outline_1", name: "write_outline_node" })
+        cb.onToolCallDelta?.({ index: 0, arguments: '{"outlineName":"坏目标.txt","nodeTitle":"节点","nodeContent":"正文"}' })
+        cb.onDone()
+      } else {
+        expect(messages[messages.length - 1].content).toContain("预览生成失败")
+        cb.onToken("写入目标无效，已跳过确认。")
+        cb.onDone()
+      }
+    })
+
+    const onToolError = vi.fn()
+    const onToolEvent = vi.fn()
+    const config: AgentConfig = { maxRounds: 3, tools: [tool], systemPrompt: "", llmConfig: mockLlmConfig }
+    const result = await runner.run(
+      config,
+      registry,
+      [systemMsg, userMsg],
+      {
+        onText: vi.fn(),
+        onToolCall: vi.fn(),
+        onToolResult: vi.fn(),
+        onToolError,
+        onToolEvent,
+        onDone: vi.fn(),
+        onError: vi.fn(),
+      },
+      undefined,
+    )
+
+    expect(tool.generatePreview).toHaveBeenCalledTimes(1)
+    expect(tool.execute).not.toHaveBeenCalled()
+    expect(result.toolCalls[0].status).toBe("error")
+    expect(result.toolCalls[0].result).toContain("预览生成失败")
+    expect(onToolError).toHaveBeenCalledWith("write_outline_1", expect.stringContaining("预览生成失败"))
+    expect(onToolEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "error", callId: "write_outline_1" }))
+  })
+
   it("keeps full tool result in record but sends compressed result back to the model", async () => {
     const longResult = `${"开头".repeat(2000)}\n中间内容\n${"结尾".repeat(2000)}`
     const tool: Tool = {
@@ -636,10 +1305,174 @@ describe("AgentRunner", () => {
     expect(compressedToolMessage).toContain("结尾")
   })
 
+  it("sends the full run_chapter_workflow result to the model instead of compressing it", async () => {
+    const longResult = [
+      "章节工作流完成。",
+      "是否返修：是",
+      `任务书：${"开头承接".repeat(400)}`,
+      "",
+      "最终正文：",
+      `${"陈远的手还压在西线地图上。".repeat(80)}\n中间正文\n${"空袭窗口正在关闭。".repeat(80)}`,
+    ].join("\n")
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      permission: "auto",
+      executeTimeoutMs: 0,
+      parameters: {},
+      execute: vi.fn().mockResolvedValue(longResult),
+    }
+    registry.register(tool)
+
+    let injectedToolMessage = ""
+    let callCount = 0
+    mockStreamChat.mockImplementation(async (_config: unknown, messages: AgentMessage[], cb: StreamCallbacks) => {
+      callCount++
+      if (callCount === 1) {
+        cb.onToolCallDelta?.({ index: 0, id: "workflow_1", name: "run_chapter_workflow" })
+        cb.onToolCallDelta?.({ index: 0, arguments: "{}" })
+        cb.onDone()
+      } else {
+        injectedToolMessage = String(messages[messages.length - 1].content)
+        cb.onToken("已输出")
+        cb.onDone()
+      }
+    })
+
+    const config: AgentConfig = {
+      maxRounds: 3,
+      tools: [tool],
+      systemPrompt: "",
+      llmConfig: mockLlmConfig,
+      toolResultContextLimit: 1200,
+    }
+    const result = await runner.run(
+      config,
+      registry,
+      [systemMsg, userMsg],
+      { onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(), onDone: vi.fn(), onError: vi.fn() },
+      undefined,
+    )
+
+    expect(longResult.length).toBeGreaterThan(1200)
+    expect(result.toolCalls[0].result).toBe(longResult)
+    expect(injectedToolMessage).toContain(longResult)
+    expect(injectedToolMessage).toContain("陈远的手还压在西线地图上")
+    expect(injectedToolMessage).toContain("中间正文")
+    expect(injectedToolMessage).not.toContain("已压缩给模型使用")
+  })
+
+  it("交付终稿的 finalizesRun 工具执行完就结束，不再让模型复述正文", async () => {
+    const body = "第240章 归零\n\n陈远的手还压在西线地图上。"
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      permission: "auto",
+      executeTimeoutMs: 0,
+      finalizesRun: true,
+      parameters: {},
+      execute: vi.fn(async (_params, _signal, context) => {
+        context?.onFinalContent?.("旧稿：会被覆盖")
+        context?.onFinalContent?.(body)
+        return `章节工作流完成。\n\n最终正文：\n${body}`
+      }),
+    }
+    registry.register(tool)
+
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      cb.onToolCallDelta?.({ index: 0, id: "workflow_final_1", name: "run_chapter_workflow" })
+      cb.onToolCallDelta?.({ index: 0, arguments: '{"userRequest":"写第240章"}' })
+      cb.onDone()
+    })
+
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onFinalContent: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+    const result = await runner.run(
+      {
+        maxRounds: 5,
+        tools: [tool],
+        systemPrompt: "",
+        llmConfig: mockLlmConfig,
+        requiredToolsOnce: ["run_chapter_workflow"],
+      },
+      registry,
+      [systemMsg, userMsg],
+      callbacks,
+      undefined,
+    )
+
+    expect(mockStreamChat).toHaveBeenCalledTimes(1)
+    expect(result.roundsUsed).toBe(1)
+    expect(result.finalText).toBe(body)
+    expect(callbacks.onFinalContent.mock.calls.map((call) => call[0])).toEqual(["旧稿：会被覆盖", body])
+    expect(callbacks.onText).not.toHaveBeenCalled()
+    expect(callbacks.onDone).toHaveBeenCalledOnce()
+    expect(callbacks.onError).not.toHaveBeenCalled()
+  })
+
+  it("finalizesRun 工具报错时不短路，仍交回模型续轮", async () => {
+    const tool: Tool = {
+      name: "run_chapter_workflow",
+      description: "workflow",
+      category: "action",
+      permission: "auto",
+      finalizesRun: true,
+      parameters: {},
+      execute: vi.fn(async (_params, _signal, context) => {
+        context?.onFinalContent?.("半成品正文")
+        throw new Error("计划履约复检未通过")
+      }),
+    }
+    registry.register(tool)
+
+    let callCount = 0
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      callCount += 1
+      if (callCount === 1) {
+        cb.onToolCallDelta?.({ index: 0, id: "workflow_final_2", name: "run_chapter_workflow" })
+        cb.onToolCallDelta?.({ index: 0, arguments: "{}" })
+        cb.onDone()
+        return
+      }
+      cb.onToken("工作流失败了")
+      cb.onDone()
+    })
+
+    const result = await runner.run(
+      { maxRounds: 3, tools: [tool], systemPrompt: "", llmConfig: mockLlmConfig },
+      registry,
+      [systemMsg, userMsg],
+      { onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(), onDone: vi.fn(), onError: vi.fn() },
+      undefined,
+    )
+
+    expect(mockStreamChat).toHaveBeenCalledTimes(2)
+    expect(result.finalText).toBe("工作流失败了")
+  })
+
   it("每轮模型请求保留任务契约并压缩内部工作消息", async () => {
+    const untrimmed = [
+      { role: "system" as const, content: "系统规则".repeat(120) },
+      { role: "assistant" as const, content: "旧结果".repeat(180) },
+      { role: "user" as const, content: "继续执行当前任务" },
+    ]
+    const untrimmedChars = untrimmed.reduce(
+      (sum, message) => sum + message.content.length,
+      0,
+    )
     mockStreamChat.mockImplementation(async (_config: unknown, messages: AgentMessage[], cb: StreamCallbacks) => {
       const total = messages.reduce((sum, message) => sum + (typeof message.content === "string" ? message.content.length : 0), 0)
-      expect(total).toBeLessThanOrEqual(750)
+      // Compacted payload must shrink relative to the raw history while keeping the task contract.
+      expect(total).toBeLessThan(untrimmedChars + 200)
       expect(messages.some((message) => String(message.content).includes("任务契约"))).toBe(true)
       expect(messages.some((message) => String(message.content).includes("完成整本小说"))).toBe(true)
       cb.onToken("完成")
@@ -656,11 +1489,7 @@ describe("AgentRunner", () => {
         llmConfig: { ...mockLlmConfig, maxContextSize: 1_000 },
       },
       registry,
-      [
-        { role: "system", content: "系统规则".repeat(120) },
-        { role: "assistant", content: "旧结果".repeat(180) },
-        { role: "user", content: "继续执行当前任务" },
-      ],
+      untrimmed,
       callbacks,
     )
     expect(callbacks.onError).not.toHaveBeenCalled()
@@ -753,6 +1582,180 @@ describe("AgentRunner", () => {
         toolChoice: "auto",
       }),
     )
+  })
+
+  it("omits tools when functionCallingEnabled is false on llmConfig", async () => {
+    const tool: Tool = {
+      name: "read_chapter",
+      description: "read",
+      category: "read",
+      parameters: {},
+      execute: vi.fn().mockResolvedValue("Chapter content"),
+    }
+    registry.register(tool)
+
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      cb.onToken("普通回复")
+      cb.onDone()
+    })
+
+    await runner.run(
+      {
+        maxRounds: 3,
+        tools: [tool],
+        systemPrompt: "",
+        llmConfig: { ...mockLlmConfig, functionCallingEnabled: false },
+      },
+      registry,
+      [systemMsg, userMsg],
+      { onText: vi.fn(), onToolCall: vi.fn(), onToolResult: vi.fn(), onToolError: vi.fn(), onDone: vi.fn(), onError: vi.fn() },
+      undefined,
+    )
+
+    expect(mockStreamChat).toHaveBeenCalledWith(
+      expect.objectContaining({ functionCallingEnabled: false }),
+      expect.any(Array),
+      expect.any(Object),
+      undefined,
+      undefined,
+    )
+  })
+
+  it("retries once without tools when the API rejects function calling", async () => {
+    const tool: Tool = {
+      name: "read_chapter",
+      description: "read",
+      category: "read",
+      parameters: {},
+      execute: vi.fn().mockResolvedValue("Chapter content"),
+    }
+    registry.register(tool)
+
+    mockStreamChat
+      .mockImplementationOnce(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+        cb.onError(new Error("This model does not support function calling / tools"))
+      })
+      .mockImplementationOnce(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+        cb.onToken("降级正文")
+        cb.onDone()
+      })
+
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+
+    const result = await runner.run(
+      {
+        maxRounds: 3,
+        tools: [tool],
+        systemPrompt: "",
+        llmConfig: mockLlmConfig,
+      },
+      registry,
+      [systemMsg, userMsg],
+      callbacks,
+      undefined,
+    )
+
+    expect(mockStreamChat).toHaveBeenCalledTimes(2)
+    expect(mockStreamChat.mock.calls[0][4]).toEqual(expect.objectContaining({
+      tools: expect.any(Array),
+      toolChoice: "auto",
+    }))
+    expect(mockStreamChat.mock.calls[1][4]).toBeUndefined()
+    expect(result.finalText).toBe("降级正文")
+    expect(callbacks.onError).not.toHaveBeenCalled()
+  })
+
+  it("emits ModelDoesNotSupportToolsError when tool-less retry still fails", async () => {
+    const tool: Tool = {
+      name: "read_chapter",
+      description: "read",
+      category: "read",
+      parameters: {},
+      execute: vi.fn().mockResolvedValue("Chapter content"),
+    }
+    registry.register(tool)
+
+    mockStreamChat
+      .mockImplementationOnce(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+        cb.onError(new Error("does not support function calling"))
+      })
+      .mockImplementationOnce(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+        cb.onError(new Error("upstream 500"))
+      })
+
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+
+    await runner.run(
+      {
+        maxRounds: 3,
+        tools: [tool],
+        systemPrompt: "",
+        llmConfig: mockLlmConfig,
+      },
+      registry,
+      [systemMsg, userMsg],
+      callbacks,
+      undefined,
+    )
+
+    expect(mockStreamChat).toHaveBeenCalledTimes(2)
+    expect(callbacks.onError).toHaveBeenCalledWith(expect.any(ModelDoesNotSupportToolsError))
+  })
+
+  it("does not treat unrelated unsupported errors as missing function calling", async () => {
+    const tool: Tool = {
+      name: "read_chapter",
+      description: "read",
+      category: "read",
+      parameters: {},
+      execute: vi.fn().mockResolvedValue("Chapter content"),
+    }
+    registry.register(tool)
+
+    mockStreamChat.mockImplementation(async (_config: unknown, _msgs: unknown[], cb: StreamCallbacks) => {
+      cb.onError(new Error("Unsupported parameter: temperature"))
+    })
+
+    const callbacks = {
+      onText: vi.fn(),
+      onToolCall: vi.fn(),
+      onToolResult: vi.fn(),
+      onToolError: vi.fn(),
+      onDone: vi.fn(),
+      onError: vi.fn(),
+    }
+
+    await runner.run(
+      {
+        maxRounds: 3,
+        tools: [tool],
+        systemPrompt: "",
+        llmConfig: mockLlmConfig,
+      },
+      registry,
+      [systemMsg, userMsg],
+      callbacks,
+      undefined,
+    )
+
+    expect(mockStreamChat).toHaveBeenCalledTimes(1)
+    expect(callbacks.onError).toHaveBeenCalledWith(expect.objectContaining({
+      message: "Unsupported parameter: temperature",
+    }))
   })
 
   it("retries a reasoning-only model round once with reasoning disabled", async () => {

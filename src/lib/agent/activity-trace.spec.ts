@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import {
+  activityEventFromToolEvent,
   appendAgentActivityEvent,
   applyAgentActivityEvent,
   createAgentActivityEvent,
@@ -269,10 +270,87 @@ describe("activity trace", () => {
   })
 
   it("resolves titles for post-draft strict stages", () => {
+    expect(resolveAgentStageTitle("final_polish")).toBe("去AI味")
     expect(resolveAgentStageTitle("execution_report")).toBe("执行报告")
     expect(resolveAgentStageTitle("execution_recheck")).toBe("执行复检")
     expect(resolveAgentStageTitle("plan_compliance")).toBe("计划履约")
     expect(resolveAgentStageTitle("plan_deviation_repair")).toBe("计划偏离返修")
     expect(resolveAgentStageTitle("plan_deviation_recheck")).toBe("计划偏离复检")
+  })
+
+  it("places 去AI味 between 校验与修正 and 最终输出", () => {
+    const stages: AgentStageTrace[] = [
+      { id: "final_output", title: "最终输出", status: "done", summary: "完成", events: [], startedAt: 400 },
+      { id: "final_polish", title: "去AI味", status: "running", summary: "去AI味中", events: [], startedAt: 300 },
+      { id: "validate_revision", title: "校验与修正", status: "done", summary: "校验", events: [], startedAt: 200 },
+    ]
+
+    expect(prepareAgentStagesForDisplay(stages).map((stage) => stage.id)).toEqual([
+      "validate_revision",
+      "final_polish",
+      "final_output",
+    ])
+    expect(getDefaultOpenAgentStageId(stages)).toBe("final_polish")
+  })
+
+  it("places read_web_page and web_search on the external_search stage", () => {
+    const page = activityEventFromToolEvent({
+      type: "call_started",
+      callId: "page-1",
+      name: "read_web_page",
+      params: { url: "https://example.test/hr" },
+      timestamp: 100,
+    })
+    expect(page).toMatchObject({
+      stageId: "external_search",
+      kind: "web_search",
+    })
+
+    const search = activityEventFromToolEvent({
+      type: "result",
+      callId: "search-1",
+      name: "web_search",
+      params: { query: "黄蓉" },
+      result: JSON.stringify({
+        status: "ok",
+        resultCount: 1,
+        results: [{ title: "黄蓉", url: "https://example.test/hr", snippet: "", source: "example.test" }],
+      }),
+      timestamp: 120,
+    })
+    expect(search.stageId).toBe("external_search")
+    expect(search.sourceRefs).toEqual([
+      { title: "黄蓉", path: "https://example.test/hr", type: "web" },
+    ])
+  })
+
+  it("uses the grouped writing search summary as activity content and keeps item URLs in sourceRefs", () => {
+    const search = activityEventFromToolEvent({
+      type: "result",
+      callId: "search-grouped",
+      name: "web_search",
+      params: { query: "鲁茨科伊" },
+      result: JSON.stringify({
+        content: "已搜索：鲁茨科伊\n\n鲁茨科伊\n- 简介 · baike.com\n  摘要",
+        searchedNames: ["鲁茨科伊"],
+        notes: [],
+        items: [{
+          name: "鲁茨科伊",
+          results: [{
+            title: "简介",
+            url: "https://m.baike.com/wikiid/123",
+            snippet: "摘要",
+            source: "baike.com",
+          }],
+        }],
+      }),
+      timestamp: 120,
+    })
+    expect(search.content).toContain("已搜索：鲁茨科伊")
+    expect(search.content).toContain("摘要")
+    expect(search.content).not.toContain("https://m.baike.com/wikiid/123")
+    expect(search.sourceRefs).toEqual([
+      { title: "简介", path: "https://m.baike.com/wikiid/123", type: "web" },
+    ])
   })
 })

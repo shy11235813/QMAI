@@ -3,15 +3,19 @@ import type { ToolRegistry } from "./registry"
 import type { AgentConfig, AgentMessage, AgentRunCallbacks, AgentRunRecord } from "./types"
 import { scopeAgentConfigTools } from "./tool-scope"
 
-export interface RunAiChatSessionCallbacks {
+interface RunAiChatSessionCallbacks {
   onText: (chunk: string) => void
+  onReasoningToken?: (chunk: string) => void
   onToolEvent?: AgentRunCallbacks["onToolEvent"]
   onActivityEvent?: AgentRunCallbacks["onActivityEvent"]
+  onFinalContent?: AgentRunCallbacks["onFinalContent"]
+  onUsage?: AgentRunCallbacks["onUsage"]
+  onUserMemoryDecision?: AgentRunCallbacks["onUserMemoryDecision"]
   onDone: () => void
   onError: (error: Error) => void
 }
 
-export interface RunAiChatSessionInput {
+interface RunAiChatSessionInput {
   userMessage: string
   projectPath?: string
   agentConfig: AgentConfig
@@ -38,11 +42,15 @@ export async function runAiChatSession(input: RunAiChatSessionInput): Promise<Ag
     input.messages,
     {
       onText: input.callbacks.onText,
+      onReasoningToken: input.callbacks.onReasoningToken,
       onToolCall: () => {},
       onToolResult: () => {},
       onToolError: () => {},
       onToolEvent: input.callbacks.onToolEvent,
       onActivityEvent: input.callbacks.onActivityEvent,
+      onFinalContent: input.callbacks.onFinalContent,
+      onUsage: input.callbacks.onUsage,
+      onUserMemoryDecision: input.callbacks.onUserMemoryDecision,
       onDone: input.callbacks.onDone,
       onError: input.callbacks.onError,
     },

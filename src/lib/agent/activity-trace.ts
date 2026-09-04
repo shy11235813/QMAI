@@ -5,16 +5,18 @@ import type {
   AgentStageTrace,
   AgentToolEvent,
 } from "./types"
+import { getWorkflowToolResultDisplay } from "./workflow-trace"
 
 const EMPTY_CONTENT = "本阶段未返回可展示内容。"
 const AGGREGATE_STAGE_IDS = new Set(["chapter_workflow", "react_tools"])
 
 /** 细粒度章节流水线阶段；存在任一此类阶段时隐藏冗余的 chapter_workflow 聚合阶段。 */
-export const DETAILED_CHAPTER_STAGE_IDS = new Set([
+const DETAILED_CHAPTER_STAGE_IDS = new Set([
   "read_context",
   "plot_analysis",
   "generate_draft",
   "validate_revision",
+  "final_polish",
   "execution_report",
   "execution_recheck",
   "plan_compliance",
@@ -23,13 +25,14 @@ export const DETAILED_CHAPTER_STAGE_IDS = new Set([
   "final_output",
 ])
 
-export const AGENT_STAGE_DISPLAY_ORDER = [
+const AGENT_STAGE_DISPLAY_ORDER = [
   "task_understanding",
   "capability_selection",
   "read_context",
   "plot_analysis",
   "generate_draft",
   "validate_revision",
+  "final_polish",
   "execution_report",
   "execution_recheck",
   "plan_compliance",
@@ -46,7 +49,7 @@ const STAGE_DISPLAY_ORDER_INDEX = new Map<string, number>(
   AGENT_STAGE_DISPLAY_ORDER.map((id, index) => [id, index]),
 )
 
-export interface CreateAgentActivityEventInput {
+interface CreateAgentActivityEventInput {
   id: string
   stageId: string
   kind: AgentActivityKind
@@ -57,7 +60,7 @@ export interface CreateAgentActivityEventInput {
   timestamp?: number
 }
 
-export interface CreateStageStartedEventInput {
+interface CreateStageStartedEventInput {
   stageId: string
   title: string
   summary: string
@@ -126,13 +129,13 @@ export function getDefaultOpenAgentStageId(stages: AgentStageTrace[]): string | 
     ?? null
 }
 
-export function filterAgentStagesForDisplay(stages: AgentStageTrace[]): AgentStageTrace[] {
+function filterAgentStagesForDisplay(stages: AgentStageTrace[]): AgentStageTrace[] {
   const hasDetailedChapterStage = stages.some((stage) => DETAILED_CHAPTER_STAGE_IDS.has(stage.id))
   if (!hasDetailedChapterStage) return stages
   return stages.filter((stage) => stage.id !== "chapter_workflow")
 }
 
-export function sortAgentStagesForDisplay(stages: AgentStageTrace[]): AgentStageTrace[] {
+function sortAgentStagesForDisplay(stages: AgentStageTrace[]): AgentStageTrace[] {
   const unknownBase = AGENT_STAGE_DISPLAY_ORDER.length
   return stages
     .map((stage, originalIndex) => ({ stage, originalIndex }))
@@ -180,10 +183,91 @@ export function activityEventFromToolEvent(event: AgentToolEvent): AgentActivity
     stageId: inferStageIdFromToolName(event.name),
     kind,
     title: `${statusText}：${event.name}`,
-    content: event.result || event.preview || formatParams(event.params),
+    content: getWorkflowToolResultDisplay(event.result) || event.preview || formatParams(event.params),
+    sourceRefs: inferSourceRefsFromToolEvent(event),
     toolCallId: event.callId,
     timestamp: event.timestamp,
   })
+}
+
+function inferSourceRefsFromToolEvent(event: AgentToolEvent): AgentActivityEvent["sourceRefs"] {
+  const fromParams = sourceRefsFromUnknown(event.params.sources)
+  if (fromParams.length > 0) return fromParams
+
+  const parsed = parseJsonObject(event.result)
+  if (!parsed) return undefined
+
+  if (Array.isArray(parsed.results)) {
+    const refs = webSourceRefsFromResults(parsed.results)
+    if (refs.length > 0) return refs
+  }
+
+  if (Array.isArray(parsed.items)) {
+    const refs = parsed.items.flatMap((item) => {
+      if (!item || typeof item !== "object") return []
+      const results = (item as { results?: unknown }).results
+      return Array.isArray(results) ? webSourceRefsFromResults(results) : []
+    })
+    if (refs.length > 0) return refs
+  }
+
+  const url = typeof parsed.url === "string" ? parsed.url.trim() : ""
+  const title = typeof parsed.title === "string" ? parsed.title.trim() : ""
+  if (!url && !title) return undefined
+  return [{ title: title || url, path: url || undefined, type: "web" }]
+}
+
+function webSourceRefsFromResults(value: unknown): NonNullable<AgentActivityEvent["sourceRefs"]> {
+  if (!Array.isArray(value)) return []
+  const refs: NonNullable<AgentActivityEvent["sourceRefs"]> = []
+  for (const item of value) {
+    if (!item || typeof item !== "object") continue
+    const record = item as Record<string, unknown>
+    const url = typeof record.url === "string" ? record.url.trim() : ""
+    const title = typeof record.title === "string" ? record.title.trim() : ""
+    if (!url && !title) continue
+    refs.push({ title: title || url, path: url || undefined, type: "web" })
+  }
+  return refs
+}
+
+function sourceRefsFromUnknown(value: unknown): NonNullable<AgentActivityEvent["sourceRefs"]> {
+  if (!Array.isArray(value)) return []
+  const refs: NonNullable<AgentActivityEvent["sourceRefs"]> = []
+  for (const item of value) {
+    if (typeof item === "string" && item.trim()) {
+      const [title, path] = splitSourceLabel(item.trim())
+      refs.push({ title, path, type: "web" })
+      continue
+    }
+    if (!item || typeof item !== "object") continue
+    const record = item as Record<string, unknown>
+    const title = typeof record.title === "string" ? record.title.trim() : ""
+    const path = typeof record.url === "string"
+      ? record.url.trim()
+      : typeof record.path === "string" ? record.path.trim() : ""
+    if (!title && !path) continue
+    refs.push({ title: title || path, path: path || undefined, type: typeof record.type === "string" ? record.type : "web" })
+  }
+  return refs
+}
+
+function splitSourceLabel(label: string): [string, string | undefined] {
+  const match = label.match(/^(.*?)(?:\s+[—-]\s+|\s+)(https?:\/\/\S+)$/)
+  if (match) return [match[1].trim() || match[2], match[2]]
+  if (/^https?:\/\//.test(label)) return [label, label]
+  return [label, undefined]
+}
+
+function parseJsonObject(text: string | undefined): Record<string, unknown> | null {
+  if (!text?.trim()) return null
+  try {
+    const parsed = JSON.parse(text) as unknown
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+    return parsed as Record<string, unknown>
+  } catch {
+    return null
+  }
 }
 
 function createStageFromEvent(event: AgentActivityEvent): AgentStageTrace {
@@ -279,6 +363,9 @@ function formatParams(params: Record<string, unknown>): string {
 }
 
 function inferStageIdFromToolName(name: string): string {
+  if (name === "web_search" || name === "read_web_page" || name === "summarize_search_results") {
+    return "external_search"
+  }
   if (/read|context|chapter_context/.test(name)) return "read_context"
   if (/skill/.test(name)) return "capability_selection"
   if (/web|search/.test(name)) return "external_search"
@@ -296,6 +383,7 @@ export function resolveAgentStageTitle(stageId: string, fallbackTitle?: string):
     chapter_workflow: "多任务写作循环",
     generate_draft: "生成章节草稿",
     validate_revision: "校验与修正",
+    final_polish: "去AI味",
     execution_report: "执行报告",
     execution_recheck: "执行复检",
     plan_compliance: "计划履约",
@@ -316,7 +404,9 @@ function inferStageTitle(event: AgentActivityEvent): string {
 function inferActivityKindFromToolName(name: string): AgentActivityKind {
   if (/skill/.test(name)) return "skill_used"
   if (/mcp/.test(name)) return "mcp_call"
-  if (/web|search/.test(name)) return "web_search"
+  if (name === "web_search" || name === "read_web_page" || name === "summarize_search_results" || /web|search/.test(name)) {
+    return "web_search"
+  }
   if (/read|context/.test(name)) return "read_source"
   return "tool_call"
 }

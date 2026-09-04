@@ -5,26 +5,27 @@ import { CHINESE_NOVEL_DE_AI_RULES } from "./de-ai-rules"
 export const DEEP_CHAPTER_TARGET_CHARS = 3000
 export const DEEP_CHAPTER_MIN_CHARS = 2200
 export const DEEP_CHAPTER_DRAFT_MAX_CHARS = 3500
-export const DEEP_CHAPTER_MAX_OUTPUT_TOKENS = 8000
+/** 与写作设置 UI 的单章目标字数范围保持一致，避免设置值被运行时悄悄钳死。 */
+export const CHAPTER_TARGET_CHARS_MIN = 1000
+export const CHAPTER_TARGET_CHARS_MAX = 10_000
 
-/** 章节生成字数规格：由设置中的“单章目标字数”推算（issue #8）。 */
+/** 章节生成字数规格：由设置中的“单章目标字数”推算（issue #8）。
+ *  输出 token 预算由 planChapterRequestBudget 按窗口比例规划，不再挂在此规格上。 */
 export interface ChapterLengthSpec {
   targetChars: number
   minChars: number
   draftMaxChars: number
-  maxOutputTokens: number
 }
 
-export const DEFAULT_CHAPTER_LENGTH_SPEC: ChapterLengthSpec = {
+const DEFAULT_CHAPTER_LENGTH_SPEC: ChapterLengthSpec = {
   targetChars: DEEP_CHAPTER_TARGET_CHARS,
   minChars: DEEP_CHAPTER_MIN_CHARS,
   draftMaxChars: DEEP_CHAPTER_DRAFT_MAX_CHARS,
-  maxOutputTokens: DEEP_CHAPTER_MAX_OUTPUT_TOKENS,
 }
 
 export function resolveChapterLengthSpec(targetChars?: number): ChapterLengthSpec {
   const target = Number.isFinite(targetChars) && (targetChars as number) > 0
-    ? Math.max(2000, Math.min(6000, Math.round(targetChars as number)))
+    ? Math.max(CHAPTER_TARGET_CHARS_MIN, Math.min(CHAPTER_TARGET_CHARS_MAX, Math.round(targetChars as number)))
     : DEEP_CHAPTER_TARGET_CHARS
   if (target === DEEP_CHAPTER_TARGET_CHARS) return DEFAULT_CHAPTER_LENGTH_SPEC
   return {
@@ -32,8 +33,6 @@ export function resolveChapterLengthSpec(targetChars?: number): ChapterLengthSpe
     // 与默认 2200/3000 保持同一比例，最低不少于 300 字
     minChars: Math.max(300, Math.round(target * (DEEP_CHAPTER_MIN_CHARS / DEEP_CHAPTER_TARGET_CHARS))),
     draftMaxChars: target + (DEEP_CHAPTER_DRAFT_MAX_CHARS - DEEP_CHAPTER_TARGET_CHARS),
-    // 中文正文约 1-2 token/字，给草稿上限留足输出空间
-    maxOutputTokens: Math.max(DEEP_CHAPTER_MAX_OUTPUT_TOKENS, Math.ceil((target + 500) * 2)),
   }
 }
 
@@ -60,6 +59,11 @@ export function buildStableContextPrefix(outline: string, contextPrompt: string)
   ].filter(Boolean).join("\n")
 }
 
+/** 可变 Skill 约束必须放在稳定缓存前缀之后，避免截断公共前缀。 */
+function skillsConstraintSection(skillsPrompt?: string): string {
+  return skillsPrompt?.trim() ?? ""
+}
+
 export function buildDeepChapterBriefPrompt(
   outline: string,
   contextPrompt: string,
@@ -69,6 +73,7 @@ export function buildDeepChapterBriefPrompt(
   lengthSpec: ChapterLengthSpec = DEFAULT_CHAPTER_LENGTH_SPEC,
   planBlueprint?: string,
   executionContractText?: string,
+  skillsPrompt?: string,
 ): string {
   const contractSection = executionContractText && executionContractText.trim()
     ? [
@@ -129,6 +134,7 @@ export function buildDeepChapterBriefPrompt(
   return [
     buildStableContextPrefix(outline, contextPrompt),
     "",
+    skillsConstraintSection(skillsPrompt),
     "你是小说写作任务规划助手。",
     "请基于上述上下文输出一份写作任务书，供后续创作使用。",
     "",
@@ -149,10 +155,12 @@ export function buildDeepChapterDraftPrompt(
   chapterNumber?: number,
   goldenThreeChapter?: GoldenThreeChapterRequest,
   lengthSpec: ChapterLengthSpec = DEFAULT_CHAPTER_LENGTH_SPEC,
+  skillsPrompt?: string,
 ): string {
   return [
     buildStableContextPrefix(outline, contextPrompt),
     "",
+    skillsConstraintSection(skillsPrompt),
     "你是专业小说正文写作助手。",
     "请严格根据上述上下文和下方写作任务书起草章节正文。",
     "",
@@ -187,10 +195,12 @@ export function buildDeepChapterRevisionPrompt(
   userRequest: string,
   chapterNumber?: number,
   goldenThreeChapter?: GoldenThreeChapterRequest,
+  skillsPrompt?: string,
 ): string {
   return [
     buildStableContextPrefix(outline, contextPrompt),
     "",
+    skillsConstraintSection(skillsPrompt),
     "你是小说正文返修助手。",
     "请根据审稿问题返修章节正文。",
     "",
@@ -293,44 +303,6 @@ export function buildDeepChapterFinalPolishPrompt(
     "待最终简单审查与去AI味正文：",
     currentContent,
   ].filter(Boolean).join("\n")
-}
-
-export function buildDeepChapterLengthRewritePrompt(
-  contextPrompt: string,
-  taskBrief: string,
-  currentContent: string,
-  userRequest: string,
-  chapterNumber?: number,
-  goldenThreeChapter?: GoldenThreeChapterRequest,
-  options?: { autoGenerateTitle?: boolean },
-): string {
-  const autoTitle = options?.autoGenerateTitle !== false
-  return [
-    "你是小说正文轻量整理助手。",
-    "请基于阶段3正文草稿做必要整理，在不影响剧情主线、人物行动、关键冲突和结尾钩子的前提下，酌情删减明显重复、循环输出和无效解释。",
-    "",
-    "硬性要求：",
-    "1. 只输出优化后的完整小说正文，不要输出解释、分析或修改说明。",
-    autoTitle ? `2. ${chapterTitleRequirement()}` : "2. 不要输出章节标题。",
-    "3. 不强制压缩到固定字数区间；保留当前章节的有效剧情容量。",
-    "4. 如果当前正文明显重复或循环，优先删掉重复内容，不得继续扩写。",
-    "5. 不得改变剧情因果、人物目标、已完成事件、关键对话含义和下一章钩子。",
-    "6. 可以优化环境、氛围、心理和过渡，但每一段都必须推动剧情、冲突、人物关系或期待。",
-    "7. 写到完整结尾后立即停止。",
-    "",
-    chapterNumber ? `目标章节：第${chapterNumber}章` : "目标章节：用户请求中的章节",
-    `用户请求：${userRequest}`,
-    goldenThreeChapterSection(goldenThreeChapter),
-    "",
-    "写作任务书：",
-    taskBrief,
-    "",
-    "当前过长正文：",
-    currentContent,
-    "",
-    "上下文：",
-    contextPrompt,
-  ].join("\n")
 }
 
 function goldenThreeChapterSection(goldenThreeChapter?: GoldenThreeChapterRequest): string {

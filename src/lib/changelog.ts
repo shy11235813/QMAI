@@ -1,4 +1,4 @@
-export interface ChangelogEntry {
+interface ChangelogEntry {
   version: string;
   date: string;
   highlights: {
@@ -6,6 +6,541 @@ export interface ChangelogEntry {
     zh: string[];
   };
 }
+
+const THREE_POINT_TWO_THIRTEEN_CHANGELOG: ChangelogEntry = {
+  version: "3.2.13",
+  date: "2026-09-03",
+  highlights: {
+    en: [
+      "[Platform Baseline] Drops Intel Mac builds. macOS is Apple Silicon only, 13.0+. Windows is x64 with AVX2 from 10 2004; Linux is x86_64 with AVX2. Release binaries use -O3 and thin LTO.",
+      "[Writing Web Search Switch] Standard and strict writing modes both follow the writing-settings web-search toggle instead of locking search to strict mode. Entity extraction and query caps are raised, and search defaults to on when eligible.",
+      "[Cursor CLI reasoning_effort] ACP catalog filtering now reads reasoning_effort instead of effort, so models such as gemini-3.8-flash are no longer dropped.",
+    ],
+    zh: [
+      "【平台基线】停打 Intel Mac，macOS 仅 Apple Silicon 且最低 13.0；Windows 为 2004+ x64 且需 AVX2，Linux 仅 x86_64 且需 AVX2。正式包改为 -O3 与 thin LTO。",
+      "【写作联网搜索独立开关】标准和严格模式都按写作设置开关补搜，不再绑死严格模式；实体抽取与查询上限提高，符合条件时默认要搜。",
+      "【Cursor CLI 识别 reasoning_effort】ACP catalog 按 reasoning_effort 过滤，不再误丢 gemini-3.8-flash。",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_TWELVE_CHANGELOG: ChangelogEntry = {
+  version: "3.2.12",
+  date: "2026-09-02",
+  highlights: {
+    en: [
+      "[Chapter Workflow Budget Bleed] Output budgets now follow each stage's actual model window, so a small-window helper model no longer crushes the task brief.",
+      "[Writing Done System Banner] Chapter writing success or failure sends a system notification with sound on Windows/macOS. Planning and user-stop do not notify.",
+      "[48K Output Preset] Settings now include a 48K output token option.",
+      "[Cursor CLI Tool Calls] Cursor CLI is reworked for native function calling instead of scraping tool_calls from text.",
+      "[Community Summary Rebuild] Community summaries are keyed by member fingerprint, so Louvain re-numbering no longer treats the same people as a new community and re-runs.",
+    ],
+    zh: [
+      "【章节工作流预算串扰】按各阶段实际模型窗口算输出预算，避免小窗口辅助模型把任务书压太短",
+      "【写作完成系统通知】章节写作完成或失败会发系统横幅，Windows/macOS 带提示音；计划阶段和用户停止不打扰",
+      "【输出上限加 48K】设置里输出 token 可选 48K",
+      "【Cursor CLI 支持工具调用】重构 Cursor CLI 对接，走原生 function calling，不再从文本里解析 tool_calls",
+      "【社区摘要误刷】社区摘要按成员指纹增量重建，Louvain 重编号后不再把同一批人当成新社区重跑",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_ELEVEN_CHANGELOG: ChangelogEntry = {
+  version: "3.2.11",
+  date: "2026-08-28",
+  highlights: {
+    en: [
+      "[Filter Thinking Output] Outline generation and de-AI now strip model thinking segments, including unlabeled Gemini thought dumps. A thinking-only response retries once with reasoning off, so English analysis no longer leaks into the outline or chapter text.",
+      "[Short Story Import Without Chapters] When a file has no chapter markers, a non-empty full text is saved as a single chapter instead of failing import. Empty files are still rejected.",
+    ],
+    zh: [
+      "【过滤思考输出】大纲和去AI味会滤掉模型思考段（含 Gemini 无标签思考），纯思考响应会关 reasoning 再试一次，避免英文分析进正文或大纲",
+      "【无章节短篇导入】没有章节标记的短篇，会把非空全文当作一章导入，不再失败；空文件仍会拦截",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_TEN_CHANGELOG: ChangelogEntry = {
+  version: "3.2.10",
+  date: "2026-08-28",
+  highlights: {
+    en: [
+      "[Book Library Import Fix] Fixed imported novels not showing in the library: chapter detection now allows leading whitespace (half/full-width spaces, tabs) before chapter headings, so such TXT files no longer fail with 'no chapter markers found' and silently drop out of the library; line-start anchoring and ghost-chapter prevention are preserved.",
+    ],
+    zh: [
+      "【拆书库：导入修复】修复「导入小说」后作品不显示：章节识别允许章节标题前带缩进（半角/全角空格、制表符），此前这类 TXT 会被判定为「未能识别到章节标记」而导入静默失败；保留行首锚定与防幻影章节能力",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_NINE_CHANGELOG: ChangelogEntry = {
+  version: "3.2.9",
+  date: "2026-08-26",
+  highlights: {
+    en: [
+      "[Chapter Extraction Fix] Chapter detection now only treats standalone 'Chapter N' headings as chapters; in-text cross-chapter references no longer create ghost chapters, and 'Volume N name + Chapter N title' same-line titles are supported without mixing the volume name into titles or body text.",
+      "[Story Map Completeness] Story map extraction now verifies it covers every selected chapter; if the AI output is truncated and drops the last chapter, it clearly asks you to retry instead of silently saving an incomplete map.",
+      "[Deletable & Recoverable Skills] Style / Character / Story skills can be deleted individually; deleted items go to the in-app recycle bin (kept 30 days) and can be restored, no longer permanently deleted.",
+      "[De-AI Review Flow] Confirming the current chapter's de-AI result automatically advances to the next pending review chapter, then closes when all are confirmed.",
+      "[Entity Web Search] Writing entity web search now picks query keywords from the chapter outline, volume outline, this chapter's goal, then the full outline, avoiding repeated identical queries.",
+      "[Formatting] Chapter formatting no longer breaks hyphens in Chinese model names or original separators, avoiding wrong spaces.",
+      "[Model Settings] Custom model names can now be fully cleared.",
+      "[Codex Speed Mode] Model settings now support switching between Standard and Fast speed modes, applied to normal generation and the main Agent chain.",
+    ],
+    zh: [
+      "【拆书库：修复提取章节遗漏最后一章】章节识别只认独立成行的「第X章」标题，正文里提到的「第X章」不再被误拆成多余章节；兼容「第X卷卷名+第X章标题」同行的排版，卷名不混入章节标题与正文",
+      "【拆书库：故事导图更完整】导图提取后自动核对是否覆盖所选全部章节；AI 输出被截断漏掉最后一章时会明确提示重试，不再静默保存只覆盖部分章节的残缺导图",
+      "【拆书库：生成内容可删除可恢复】文风 Skill、角色 Skill、故事导图都能单独删除；删除后进入应用内回收站（保留 30 天）可恢复，不再直接永久删除",
+      "【写作：去AI味审核更顺手】确认当前章节的去AI味结果后自动跳到下一篇待审核章节，全部确认后自动收尾",
+      "【写作：实体补搜更精准】写作时的实体补充搜索按章纲、卷纲本章内容、本章目标、完整大纲依次选取关键词，避免开头反复触发相同查询",
+      "【写作：排版更稳妥】章节排版不再破坏「中文型号」里的连字符和原始间隔号，避免生成多余空格",
+      "【模型设置：自定义模型名称可清空】修复名称删除后立刻被默认名回填的问题，现在可彻底清空",
+      "【模型设置：Codex 速度档位】可切换「标准 / 快速」速度模式，普通生成和主 Agent 调用都生效",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_EIGHT_CHANGELOG: ChangelogEntry = {
+  version: "3.2.8",
+  date: "2026-08-25",
+  highlights: {
+    en: [
+      "[Parallel Book Analysis] Character / Story / Style analyses now truly run in parallel (concurrency 2→4); starting Story extraction no longer cancels an in-progress Character extraction. Each task's progress is shown inside its own Skill tab instead of pinned on top.",
+      "[Story Skill Cleanup] Removed the opening-hook / setup / payoff / ending-hook framework text; the story map is now displayed directly under the Story Skill tab (with a hint when not extracted yet).",
+      "[Story Map History Preserved] Every generated story map is saved as history (story-maps/story-map-<timestamp>), listed newest-first with expand/collapse, and no longer overwritten; legacy single-file maps still work.",
+      "[Triple Quality Verification] Character / Style / Story extractions now run background audits: cross-domain evidence, predictive power, and uniqueness checks plus stress tests (alternate scenarios, boundary counterexamples, confusion trade-offs); reports are saved to verification/<skill>-verification.json/.md.",
+      "[Character Skill Dialog] 'Pick a Character → Generate Skill' now always lists all recognized/saved characters (sorted by importance); clicking Generate closes the dialog immediately, runs in the background, and shows a toast when done.",
+      "[Character Persistence & Fixes] Recognized characters are persisted as character profiles automatically. Fixed the disabled 'Add to Custom Soul' button via deterministic Skill↔character matching (exact filename → safe name → aliases → frontmatter name). Task-completion Toast 'View' now routes to the matching Skill dialog / tab.",
+      "[Model Settings Merge] LLM, Default Model, Vector, and Rerank model configs are merged into one 'Model Settings' entry with horizontal tabs (LLM shown by default); duplicate model settings were removed from Writing Settings; fixed the missing 'Default Model (General)'.",
+      "[UI Cleanup] Removed the whole Batch Import Task panel from the book library (importing itself still works); removed the Skill Library / Story Framework / Edit Chapter buttons from the AI Chat toolbar.",
+      "[HTML View / Edit] .html files opened inside the app now support Preview / Source switching, which also works with story maps.",
+    ],
+    zh: [
+      "【拆书并行分析】角色 / 故事 / 文风分析真正并行（并发上限 2→4），点「故事 Skill」不再取消正在进行的「角色 Skill」；各任务进度显示在各自 Skill 页签内，不再置顶",
+      "【故事 Skill 精简】删除「开局钩子 / 铺垫 / 爽点 / 结尾钩子」框架文案；故事导图直接显示在故事 Skill 下方，未提取时给出提示",
+      "【故事导图历史全保留】每次生成的导图独立存档（story-maps/story-map-时间戳）并按时间新在前全部列出，支持展开/收起，不再互相覆盖；兼容旧单文件数据",
+      "【三重质量验证】角色 / 文风 / 故事提取后台自动审计：跨域佐证、预测力、独特性三重验证 + 换场景、边界反例、混淆取舍压力测试；报告落盘 verification/<技能>-verification.json/.md",
+      "【角色 Skill 弹窗】「选择角色生成 Skill」始终展示全部已识别并保存的角色（按重要度排序）；点击生成立即关闭弹窗，后台自动完成并 toast 提示",
+      "【角色保存与修复】识别角色自动持久化为角色档案，无需重新提取；修复自定义灵魂库按钮置灰（Skill↔角色改为确定性匹配：文件名精确名→安全名→别名→frontmatter name）；任务完成 Toast「查看」正确路由到对应 Skill 弹窗/页签",
+      "【模型设置融合】大语言模型 / 默认模型 / 向量模型 / 重排模型合并为一个「模型设置」一级入口，内部横向 Tab，默认显示大语言模型；写作设置不再重复模型配置；修复「默认模型（通用）」找不到",
+      "【界面精简】删除作品库「批量导入任务」整个面板（导入功能保留）；删除 AI 会话工具栏「技能库 / 故事框架 / 编辑章节」入口",
+      "【HTML 查看与编辑】软件内打开的 .html 支持「预览 / 源码」切换，可配合故事导图使用",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_SEVEN_CHANGELOG: ChangelogEntry = {
+  version: "3.2.7",
+  date: "2026-08-23",
+  highlights: {
+    en: [
+      "[Chapter Workflow No Longer Skips Required Steps] If the model misses the mandatory chapter workflow, QMAI now runs a deterministic fallback; failures can be force-retried and include diagnostics.",
+      "[More Reliable Streaming Tool Calls] Multiple tool calls or text arriving in the same streamed response are no longer dropped.",
+      "[De-AI Thought Summary Stripped] Gemini thought summaries are filtered from de-AI results before the rewritten draft is shown.",
+    ],
+    zh: [
+      "【章节工作流不再跳过必选步骤】模型漏调章节必选工作流时自动走确定性兜底；失败后可强制重试，并保留诊断信息",
+      "【流式工具调用更可靠】同一段流式响应里同时出现多个工具调用或正文时不再遗漏",
+      "【去 AI 味不再混入思考摘要】Gemini 的思考摘要会在展示改写稿前过滤掉",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_SIX_CHANGELOG: ChangelogEntry = {
+  version: "3.2.6",
+  date: "2026-08-20",
+  highlights: {
+    en: [
+      "[Writing Workflow Shows Web Search] Writing web search now appears in the workflow timeline, grouped by name with titles and short snippets.",
+      "[Review Timeout and De-AI Draft Loss] Review no longer false-alarms on timeout, and a failed de-AI pass no longer drops the draft.",
+      "[Background Writing Survives Sleep] Long writing tasks keep running after the window is hidden or the machine sleeps.",
+      "[Diff Editor Replaced] The chapter diff view now uses SourceDiffEditor for more reliable line diffs.",
+    ],
+    zh: [
+      "【写作工作流能看见联网】写作联网会出现在工作流时间线，按人名分组显示标题和摘要",
+      "【审稿超时和去AI味丢稿】审稿不再误报超时，去AI味失败也不会把稿弄丢",
+      "【后台写作不再被休眠卡住】隐藏窗口或系统休眠后，长任务还能继续跑",
+      "【对比编辑更稳】章节对比换成 SourceDiffEditor，行对比更可靠",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_FIVE_CHANGELOG: ChangelogEntry = {
+  version: "3.2.5",
+  date: "2026-08-17",
+  highlights: {
+    en: [
+      "[Custom Model Settings Persist] Custom LLM configs and Follow Model still work after a restart.",
+      "[De-AI Text Subtraction] De-AI now compresses synonym loops and empty busyness.",
+      "[Gemini Thought Summary Stripped] Standard and Strict modes no longer write Gemini English thought summaries into the chapter draft.",
+    ],
+    zh: [
+      "【自定义模型设置不再丢】自定义 LLM 配置和「跟随模型」重启后还会在",
+      "【去AI味加了文字减法】去AI味会压同义反复和无效热闹",
+      "【Gemini 思考摘要不再进正文】标准和严格模式不再把 Gemini 的英文思考摘要写进章节终稿",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_FOUR_CHANGELOG: ChangelogEntry = {
+  version: "3.2.4",
+  date: "2026-08-16",
+  highlights: {
+    en: [
+      "[Fast/Standard Mode Copy] Fast and Standard modes no longer preview that they will enter review or de-AI polishing; process copy now matches the actual flow, which finishes after the draft.",
+    ],
+    zh: [
+      "【快速/标准模式文案】快速和标准模式不再预告会进入审稿和去AI味，过程说明和实际流程一致",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_THREE_CHANGELOG: ChangelogEntry = {
+  version: "3.2.3",
+  date: "2026-08-16",
+  highlights: {
+    en: [
+      "[Fast Mode Uses Your Selected Model] Fast mode now writes with the writing model you pick in the chat box, instead of silently switching to the default model.",
+      "[@ Skills Now Applied When Writing] Skills you pick with @, or skill names you type, now actually get used when writing chapters.",
+      "[Outline Standard Mode Visible Again] Standard-mode generation steps show up in the conversation again, and the cards no longer flicker.",
+      "[Context Usage Bar No Longer Looks Full] The usage bar fills against the context limit, so half used looks half full.",
+    ],
+    zh: [
+      "【快速模式用你选的写作模型】快速模式会用聊天框里选中的写作模型来写，不再偷偷换成默认模型",
+      "【写正文时真正用上 @技能】用 @ 选中的技能，或直接写技能名，写章节时都会真正用上",
+      "【大纲标准模式过程重新看得见】标准模式生成时，过程重新显示在对话里，卡片也不再闪来闪去",
+      "【上下文用量条不再虚满】用量条按上下文上限显示，用了一半就显示一半，不会半满却铺满整根",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_TWO_CHANGELOG: ChangelogEntry = {
+  version: "3.2.2",
+  date: "2026-08-15",
+  highlights: {
+    en: [
+      "[Qwen3.5/3.6 Ollama 500 Fix] Extra system messages for Qwen3.5/3.6 are merged into the first one, so local Ollama chapter writing and outline generation no longer fail with HTTP 500 (System message must be at the beginning).",
+      "[Re-extract Overwrites Timeline] Re-extracting chapter memory now replaces that chapter's tracking timeline instead of appending, so the same events no longer pile up as duplicate rows.",
+      "[Faster Chapter Memory Extract] Chapter ingest uses fewer tokens and skips duplicate wiki/snapshot writes; re-extract rebuilds derived memory from snapshots instead of stacking old foreshadowing and cognition.",
+    ],
+    zh: [
+      "【Qwen3.5/3.6 Ollama 500 修复】本地 Ollama 用 Qwen3.5/3.6 写章节或大纲时，多余的 system 会合到第一条，不再报 HTTP 500（System message must be at the beginning）",
+      "【重提取覆盖时间线】重新提取章节记忆时，该章 tracking 时间线改为覆盖而不是追加，同一批事件不会再堆出重复行",
+      "【章节记忆提取更快】摄取少耗 token、去掉重复写入；重提取从快照重建派生记忆，不再把旧认知/伏笔叠进去",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_ONE_CHANGELOG: ChangelogEntry = {
+  version: "3.2.1",
+  date: "2026-08-14",
+  highlights: {
+    en: [
+      "[Independent Outline Fast Mode] AI Outline now has its own Fast / Standard switch, separate from chapter writing. Fast mode answers like a normal chat; Standard still runs the full outline workflow.",
+      "[Outline and Chapter Modes Remembered Separately] After restart, each restores its last choice. Changing the outline mode no longer overwrites chapter Fast / Standard / Strict.",
+      "[More Accurate Outline Save Folders] Save type is inferred from the title and your original request, so a chapter outline that mentions volume beats is no longer saved as a volume outline. If the save dialog is missing after generation, a confirmation still appears.",
+    ],
+    zh: [
+      "【大纲独立快速模式】AI 大纲现在有自己的「快速 / 标准」，不再跟写正文共用一套；快速模式像普通对话直接出稿，标准模式仍走完整工作流",
+      "【大纲和正文模式分开记住】重启后各自恢复上次选择，改大纲模式不会把正文的快速/标准/严格改掉",
+      "【大纲保存分类更准】按标题和你说的话判断存到章纲、卷纲等文件夹；章纲里提到「卷纲」也不再存错。生成完如果没弹出保存，会再补一次确认",
+    ],
+  },
+};
+
+const THREE_POINT_TWO_ZERO_CHANGELOG: ChangelogEntry = {
+  version: "3.2.0",
+  date: "2026-08-14",
+  highlights: {
+    en: [
+      "[Chapter Draft Delivered Directly] After the chapter workflow finishes, the final draft is shown in the chat immediately. The outer Agent no longer retells or rewrites it, so you wait less and the text is less likely to get altered.",
+      "[DeepSeek Empty-Thinking 400 Fix] Empty thinking content is no longer sent back after tool calls; if thinking cannot be replayed, thinking is turned off automatically so DeepSeek no longer returns HTTP 400.",
+    ],
+    zh: [
+      "【章节终稿直接交付】章节工作流写完后，终稿立刻出现在对话里；外层 Agent 不再复述改写一遍，少等一轮，也不容易把已经定稿的正文改坏",
+      "【DeepSeek 思考空串 400 修复】工具调用后不再回传空的思考内容；无法回放思考时自动关闭 thinking，避免 DeepSeek 报 HTTP 400",
+    ],
+  },
+};
+
+const THREE_POINT_ONE_NINE_CHANGELOG: ChangelogEntry = {
+  version: "3.1.9",
+  date: "2026-08-14",
+  highlights: {
+    en: [
+      "[Strict-mode Entity Web Search] When writing chapter body in strict mode, missing local characters/settings are now looked up online. The current chapter outline is no longer treated as 'already in the library', which previously skipped the search.",
+      "[Codex as Main Agent] A locally signed-in Codex CLI can now run as the main Agent for writing and outlines; also fixed picking the wrong or missing outline during writing.",
+      "[Long Chapter No Longer Truncated] Full chapter-workflow text is no longer cut at 6,000 characters; the tool-result compression cap is raised to 10,000 characters so long drafts come back intact.",
+      "[De-AI as Its Own Stage] De-AI polish now shows as a separate progress stage, so you can see whether that step actually ran.",
+      "[Stable Context Cache & Usage] Cache prefixes stay stable across requests, and each provider call's token usage is recorded so you can check what this run actually cost.",
+    ],
+    zh: [
+      "【严格模式实体联网补搜】严格模式写正文时，本地资料缺角色/设定会自动联网补搜；不再把本章大纲误判成「本地已有」而跳过搜索",
+      "【Codex 主 Agent】本机已登录的 Codex CLI 可直接当主 Agent 跑写作和大纲，并修复写作时选错或漏选大纲的问题",
+      "【长章节不再被截断】章节工作流完整正文不再被 6000 字砍断；工具结果压缩上限提到 10000 字，长稿回传更完整",
+      "【去 AI 味独立阶段】去 AI 味在进度里单独显示，方便确认这一步有没有跑完",
+      "【上下文缓存与用量】稳定缓存前缀，并记录供应商每次请求的用量，方便核对本次调用花了多少",
+    ],
+  },
+};
+
+const THREE_POINT_ONE_EIGHT_CHANGELOG: ChangelogEntry = {
+  version: "3.1.8",
+  date: "2026-08-13",
+  highlights: {
+    en: [
+      "[app-state Persistence Fix] On startup, a corrupted or truncated app-state.json is now recovered from its .bak backup; plugin-store truncating writes are disabled in favor of atomic persist, and empty/near-empty configs are refused so they cannot overwrite the existing config.",
+      "[Skill Routing Fix] Unified the canonical skill route for outline and body generation so deterministic workflows no longer call apply_skill repeatedly or guess the wrong skill; fixed auto-generation after intent analysis, internal prompt display, and tool error states.",
+    ],
+    zh: [
+      "【app-state 持久化防丢失】启动时自动从 .bak 备份恢复损坏或被截断的 app-state.json；关闭 plugin-store 的截断写入，改为原子持久化；拒绝用无实质内容的配置覆盖现有配置，防止配置被清空",
+      "【Skill 路由修复】统一大纲与正文的规范 Skill 路由，确定性工作流不再重复调用或猜错 apply_skill；修复意图分析后自动生成、内部 Prompt 展示与工具错误状态",
+    ],
+  },
+};
+
+const THREE_POINT_ONE_SEVEN_CHANGELOG: ChangelogEntry = {
+  version: "3.1.7",
+  date: "2026-08-13",
+  highlights: {
+    en: [
+      "[PDF Support Removed] Removed PDF/PDFium support and the raw-source import UI. PDFium parser, PDF text/image extraction commands, and PDFium binaries in packaging/CI/portable builds are gone; reading a leftover .pdf now returns an 'unsupported extraction' placeholder instead of breaking as UTF-8.",
+      "[Source Sidebar & Watch Removed] Removed the unmounted raw-source import sidebar and the hidden watch/scheduled-import settings; opening a project or saving settings no longer starts raw/sources watching or scheduled import. Office text parsing, outline view, chapter import, and memory wiki remain.",
+    ],
+    zh: [
+      "【移除 PDF 支持与原始资料导入 UI】产品主路径（章节、拆书）不依赖 PDF，本次移除 PDFium 解析器、PDF 抽文本/抽图命令以及打包/CI/便携版中的 PDFium 二进制；对残留 .pdf 文件返回「不支持提取」占位，不再按 UTF-8 读取导致异常",
+      "【移除资料侧栏与监视/定时导入设置】删除未挂载的「原始资料」导入侧栏和已隐藏的监控/定时导入设置；打开项目与保存设置不再启动 raw/sources 监视或定时导入；Office 解析、大纲视图、章节导入与记忆 wiki 保留不受影响",
+    ],
+  },
+};
+
+const THREE_POINT_ONE_SIX_CHANGELOG: ChangelogEntry = {
+  version: "3.1.6",
+  date: "2026-08-13",
+  highlights: {
+    en: [
+      "[Context Budget Rework] Unified context budget planning into the token domain with a 90% window safety factor, added an explicit output-token ceiling (user settings cap always wins), and fixed the CJK context-pack density so the window is no longer shrunk to a quarter of its size.",
+      "[Output Budget as Window Fraction] Chapter generation, outline, and analysis output budgets now scale with the model window (chapter generation keeps a 15,360-token floor); max_tokens is always sent on HTTP providers and adjusted down automatically when the endpoint reports its limit.",
+      "[Context Usage Ring] AI Chat now shows a context-usage ring; whole-chapter histories collapse by disk-save state. Generation detail statistics were reworked and token wording unified; the obsolete in-settings context-token budget was removed.",
+      "[Chapter Instruction Parsing] Writing instructions that omit the '第' prefix (e.g. '写5章') are now recognized with the same confidence as '第五章'.",
+      "[Cited Path Fix] Fixed fabricated citation paths in chat references and false outline-directory references.",
+      "[Writing Settings Alignment] Writing settings were re-wired to the real runtime path; per-chapter target length clamped to 1000–10000 to match the settings UI; the dead deep-mode AI-review switch was removed.",
+    ],
+    zh: [
+      "【上下文预算重构】统一上下文预算到 token 域并按窗口 90% 安全系数规划；新增输出 token 上限配置（用户设置上限始终优先）；修复 CJK 资料包密度换算，不再把窗口缩小到四分之一",
+      "【输出预算改为窗口比例】章节生成、大纲、分析的输出预算随模型窗口缩放（章节生成保底 15360 token）；HTTP 提供商始终外发 max_tokens，接口报出上限时自动下调重试",
+      "【上下文用量圆环】AI 会话新增上下文用量圆环，按落盘状态折叠整章历史；重做生成详情统计口径并统一 Token 表达；移除设置中架空的上下文 Token 预算",
+      "【章节写作指令增强】省略「第」字的章节写作指令（如「写5章」）与「第五章」同置信度识别（合并自 PR #47）",
+      "【引用路径修复】修复聊天引用路径虚造与大纲目录误引用（合并自 PR #49）",
+      "【写作设置对齐】写作设置重新接到真实运行路径；单章目标字数钳制为 1000–10000 与设置 UI 一致；删除已架空的深度模式审稿开关",
+    ],
+  },
+};
+
+const THREE_POINT_ONE_FIVE_CHANGELOG: ChangelogEntry = {
+  version: "3.1.5",
+  date: "2026-08-12",
+  highlights: {
+    en: [
+      "[MiMo Thinking Fix] Fixed Xiaomi MiMo models hitting the thinking token cap and producing no response. MiMo is now correctly recognized as a chat-template thinking model, so the auto-retry with thinking disabled works properly. Also added max_tokens protection for all OpenAI-compatible thinking models (Qwen3, MiMo, DeepSeek, GLM-5+) to ensure the response has enough room for both reasoning and answer.",
+      "[Writing Settings] Wired de-AI batch concurrency to the chapter queue, clamped chapter target length to 1000–10000 (matching the writing-settings UI), persisted the revision-feedback window and chat history immediately, applied retrieval Top-K to graph search, enabled prior-chapter analysis in standard mode, and deleted the dead deep-mode AI-review switch (strict/standard/fast already own that decision).",
+    ],
+    zh: [
+      "【小米 MiMo 思考上限修复】修复使用小米 MiMo 模型时频繁提示「思考上限」、只输出思考内容不出正文的问题。MiMo 现在被正确识别为 chat_template_kwargs 类型思考模型，自动关闭思考重试可正常生效；同时为所有 OpenAI 兼容思考模型（Qwen3、MiMo、DeepSeek、GLM-5+）增加 max_tokens 输出保护，确保思考和正文都有足够 token 空间，不再因思考耗尽输出配额而空响应",
+      "【写作设置生效修复】批量去 AI 味并发数接到当前章节队列；单章目标字数钳制为 1000–10000（与写作设置 UI 一致）；修改反馈窗口与对话历史立即落盘；检索 TOPK 同时约束图谱检索；前情分析在标准模式也可生效；删除已被工作流模式架空的「深度模式：AI 审稿与自动返修」开关（含配置字段）",
+    ],
+  },
+};
+
+const THREE_POINT_ONE_TWO_CHANGELOG: ChangelogEntry = {
+  version: "3.1.2",
+  date: "2026-08-08",
+  highlights: {
+    en: [
+      "[DeepSeek Context Fix] Fixed response truncation when using DeepSeek models. DeepSeek default context window increased to 1M (1,000,000 tokens); runtime auto-correct applies even when DeepSeek models are selected under Custom preset.",
+    ],
+    zh: [
+      "【DeepSeek 上下文截断修复】修复使用 DeepSeek 模型时回答总是被截断的问题。DeepSeek 默认上下文窗口提升至 100 万 token；即使用户在自定义预设下选择 DeepSeek 模型，运行时也会自动修正为 1M 上下文，不再截断长内容",
+    ],
+  },
+};
+
+const THREE_POINT_ONE_ONE_CHANGELOG: ChangelogEntry = {
+  version: "3.1.1",
+  date: "2026-08-06",
+  highlights: {
+    en: [
+      "[Outline Save Queue Fix] Pending outline save confirmations are now merged and queued without being overwritten by later generation rounds; normal and character save batches drain in order.",
+      "[Runtime Alignment] Updated frontend and Rust dependencies and aligned local and CI builds with Node.js 24 LTS.",
+    ],
+    zh: [
+      "【大纲保存队列修复】后续生成轮次不再覆盖尚未确认的大纲保存请求；普通大纲批次合并去重，普通与人物批次按顺序排队处理",
+      "【运行环境对齐】更新前端与 Rust 依赖，并将本地和 CI 构建环境统一到 Node.js 24 LTS",
+    ],
+  },
+};
+
+const THREE_POINT_ONE_ZERO_CHANGELOG: ChangelogEntry = {
+  version: "3.1.0",
+  date: "2026-08-06",
+  highlights: {
+    en: [
+      "[Save Flow Simplification] Removed automatic review interception before saving chapters and outlines; manual review in the Review Center remains available.",
+    ],
+    zh: [
+      "【保存流程简化】移除章节和大纲保存前的自动审稿拦截；审稿中心的手动审稿功能保持不变",
+    ],
+  },
+};
+
+const THREE_POINT_ZERO_NINE_CHANGELOG: ChangelogEntry = {
+  version: "3.0.9",
+  date: "2026-08-04",
+  highlights: {
+    en: [
+      "[Settings Panel Layout Adjustment] Renamed the 'Novel' category in Settings to 'Writing Settings', and moved it from below 'Interface' to below 'Vector Retrieval', placing writing-related settings closer to retrieval model configuration.",
+    ],
+    zh: [
+      "【设置面板布局调整】将设置面板中的「小说」类别更名为「写作设置」，并从「界面」下方调整到「向量检索」下方，使写作相关设置更靠近检索模型配置，符合使用逻辑",
+    ],
+  },
+};
+
+const THREE_POINT_ZERO_EIGHT_CHANGELOG: ChangelogEntry = {
+  version: "3.0.8",
+  date: "2026-08-04",
+  highlights: {
+    en: [
+      "[Character Selection Gate] Book analysis character deep-dive now uses an identify -> select target characters -> queue deep-dive flow (awaiting-character-selection), avoiding blind deep-dive on all characters. (Merged from PR #43, thanks @darknessomi)",
+      "[Visual Progress] Pipeline/scheduler expose runtime fine-grained progress (phase text + percentage + currentItem), wired to task bar and chunk row UI.",
+      "[JSON Tolerance] LLM dirty JSON now parsed via jsonrepair, reducing character/story/style adapter parse failures.",
+      "[Character Sorting] Character result list panel sorts by importance -> type -> name, important characters first.",
+      "[Orphan Chunk Fix] Reassigning tasks now clears old disk chunks via replaceAnalysisTaskChunks; scheduler/aggregate only honor expectedIds to prevent orphan pending from running LLM.",
+      "[Progress Stuck / Fake 100% Fix] Chunk occupies 0-90%, aggregate/publish uses phase percentage; concurrent running progress accumulates; fixed {total} template not interpolated.",
+      "[Partial Failure Tolerance] Single chapter/character/6-dim failure can skip with warnings; partial chunk failure can still aggregate/publish; all fail only then fail; continue resets failed chunks.",
+      "[UI Cleanup] Cleaned P0 broken-link novel UI (de-ai-batch, dismantling/plot-framework, character-profile, foreshadowing, timeline, clue-board, etc.).",
+    ],
+    zh: [
+      "【角色选择门禁】拆书库角色深度分析增加「识别 → 勾选目标角色 → 再排队深挖」门禁流程，避免对所有角色盲目深挖浪费算力（合并自 PR #43，感谢 @darknessomi 贡献）",
+      "【可视化进度】pipeline/scheduler 暴露运行时细粒度进度（阶段文案+百分比+currentItem），接到任务条/区块行 UI",
+      "【JSON 容错解析】LLM 脏 JSON 经 jsonrepair 解析，降低角色/故事/文风 adapter 解析失败率",
+      "【角色排序】角色结果列表面板按「重要度→类型→名称」排序，重要角色优先展示",
+      "【孤儿区块修复】重配任务时清磁盘旧区块，调度/汇总只认 expectedIds，避免孤儿 pending 误跑 LLM",
+      "【进度钉死修复】chunk 占 0-90%，aggregate/publish 用 phase 百分比，修复 {total} 未插值与假 100%",
+      "【部分失败容忍】单章/单角色/6 维失败可跳过并带 warnings，部分区块失败仍可 aggregate/publish",
+      "【UI 清理】清理 P0 断链 novel UI（de-ai-batch、拆书/情节框架、角色档案、伏笔、时间线、线索板等）",
+    ],
+  },
+};
+
+const THREE_POINT_ZERO_SEVEN_CHANGELOG: ChangelogEntry = {
+  version: "3.0.7",
+  date: "2026-08-04",
+  highlights: {
+    en: [
+      "[Chinese Chapter Number Routing Fix] Unified task router chapter number token parsing so Chinese number commands like '编写第五章' / '生成第五章' now hit write_chapter with the same high confidence as Arabic numerals. Also fixed continuation/rewrite/polish/review intents and hasExplicitLaterChapterNumber for Chinese chapter numbers. (Merged from PR #42, thanks @darknessomi)",
+      "[Dismantling Library Unstable] The dismantling library is currently unstable; usage is not recommended until stabilized.",
+    ],
+    zh: [
+      "【中文数字章号识别修复】统一任务路由章号 token，使「编写第五章」/「生成第五章」等中文数字指令与阿拉伯数字一样高置信命中写章任务。同步修复续写/改写/润色/审稿意图及 hasExplicitLaterChapterNumber 对中文章号的支持（合并自 PR #42，感谢 @darknessomi 贡献）",
+      "【拆书库不稳定】拆书库目前不稳定，建议暂不使用，待后续版本修复稳定后恢复",
+    ],
+  },
+};
+
+const THREE_POINT_ZERO_SIX_CHANGELOG: ChangelogEntry = {
+  version: "3.0.6",
+  date: "2026-08-03",
+  highlights: {
+    en: [
+      "[Outline Save Blank Fix] Fixed 'Save as Outline' writing near-empty files due to extractBodyContent stripping markdown fences; empty content no longer writes to disk. (Merged from PR #40, thanks @darknessomi)",
+      "[Outline Silent Save Fix] Outline types no longer auto-save silently; unified through outlineSaveRequests -> confirmation dialog -> write. write_outline_node disabled in outline conversations to prevent double-write.",
+      "[Switch Project Chapter Residue Fix] Fixed chapters from project A still open after switching to project B: lastReadChapter isolated by projectId, path ownership validated on restore, fileContent and session restore keys cleaned.",
+      "[Entity Miss Web Search] When local entities are not found for character/setting questions, agent now proactively enables web_search. (Merged from feat/entity-miss-web-search)",
+      "[Dismantling Library Unstable] The dismantling library is currently unstable; usage is not recommended until stabilized.",
+    ],
+    zh: [
+      "【大纲保存空白修复】修复手动「保存为大纲」因 extractBodyContent 误删 markdown 围栏而写入近空白文件；空 content 不再落盘（合并自 PR #40，感谢 @darknessomi 贡献）",
+      "【大纲静默落盘修复】禁止章纲等大纲类型静默 auto-save，统一走确认弹窗；大纲对话禁用 write_outline_node 切断双写",
+      "【切换项目章节残留修复】修复切换写作项目后仍打开其他项目章节：lastReadChapter 按 projectId 隔离，恢复时校验路径归属",
+      "【实体未命中 web_search】本地实体未命中时主动启用 web_search（合并自 feat/entity-miss-web-search）",
+      "【拆书库不稳定】拆书库目前不稳定，建议暂不使用，待后续版本修复稳定后恢复",
+    ],
+  },
+};
+
+const THREE_POINT_ZERO_FIVE_CHANGELOG: ChangelogEntry = {
+  version: "3.0.5",
+  date: "2026-08-03",
+  highlights: {
+    en: [
+      "[Immersive Writing Truncation Fix] Adopted CSS `field-sizing: content` to let the textarea auto-size natively, fixing the bug where the end of chapter body text was clipped when the window was shrunk. Falls back to JS scrollHeight + ResizeObserver when unsupported. (Merged from PR #39, thanks @darknessomi)",
+      "[Memory Center Crash Fix] Fixed 'Application error (React error #300)' when selecting a memory and clicking 'View Memory' in the Memory Center. Root cause: 3 useMemo hooks were placed inside a conditional branch, violating the Rules of Hooks.",
+      "[Dismantling Library Unstable] The dismantling library is currently unstable; usage is not recommended until stabilized.",
+    ],
+    zh: [
+      "【沉浸式写作正文截断修复】采用 CSS `field-sizing: content` 原生方案，彻底修复缩小窗口时沉浸式写作正文末尾内容被截断不可见的问题。不支持时降级为现有 JS scrollHeight + ResizeObserver 逻辑。（合并自 PR #39，感谢 @darknessomi 贡献）",
+      "【记忆中心崩溃修复】修复记忆中心选中记忆后点击「查看记忆」时显示「应用运行出错（React error #300）」的崩溃问题。根因：3 个 useMemo hooks 被放在条件分支内部，违反 React Hooks 规则。",
+      "【拆书库不稳定】拆书库目前不稳定，建议暂不使用，待后续版本修复稳定后恢复",
+    ],
+  },
+};
+
+const THREE_POINT_ZERO_FOUR_CHANGELOG: ChangelogEntry = {
+  version: "3.0.4",
+  date: "2026-08-02",
+  highlights: {
+    en: [
+      "[Skill Favorites] Star any skill in the sidebar to save it to a global favorites list; access them from the new 'Favorites' tab.",
+      "[Cross-Project Copy] Copy any favorited skill to the current project with one click; works across different projects.",
+      "[Global Storage] Favorites are stored globally via Tauri plugin-store; they persist across project switches.",
+      "[Content Snapshot] Favoriting captures a content snapshot; favorites remain intact even if the original skill is modified or deleted.",
+      "[Foreshadowing Fix] Fixed foreshadowing ingestion: full/half-width colon compatibility, name normalization, deduplication.",
+      "[Abandoned State] Foreshadowing now supports 'abandoned' status; new cleanup maintenance tool added in Settings.",
+      "[Chat Model Dropdown] Fixed dropdown clipping in chat model selector; now expands upward when space is insufficient.",
+      "[Thinking Mode Fix] Fixed reasoning_content propagation in multi-turn tool calls for thinking models.",
+      "[Dismantling Library Unstable] The dismantling library is currently unstable; usage is not recommended until stabilized.",
+    ],
+    zh: [
+      "【技能库收藏】侧边栏技能卡片新增星标按钮，一键收藏到全局收藏列表，通过新增的「收藏」Tab 集中查看",
+      "【跨项目复制】收藏列表支持「复制到当前项目」，一键将收藏的技能复制到当前打开的项目，跨项目复用更便捷",
+      "【全局存储】收藏数据通过 Tauri plugin-store 全局存储，切换项目不丢失",
+      "【内容快照】收藏时固化技能内容快照，原技能被修改或删除后收藏不会失效",
+      "【伏笔摄取修复】修复伏笔摄取全角/半角冒号兼容、name 字段归一化、重复伏笔去重问题",
+      "【已放弃状态】伏笔新增「已放弃」状态，设置中新增伏笔清理维护工具",
+      "【聊天模型下拉修复】修复聊天模型选择下拉框被裁切问题，空间不足时自动向上展开",
+      "【思维模式修复】修复思维模式多轮工具调用时 reasoning_content 未正确回传问题",
+      "【拆书库不稳定】拆书库目前不稳定，建议暂不使用，待后续版本修复稳定后恢复",
+    ],
+  },
+};
+
+const THREE_POINT_ZERO_THREE_CHANGELOG: ChangelogEntry = {
+  version: "3.0.3",
+  date: "2026-08-01",
+  highlights: {
+    en: [
+      "【Multi-Agent Character Profiles】Generate character profiles with independent agents for each character; auto-plan character list, parallel generation, structured save - no more 'unable to split characters' error.",
+      "【Dismantling Library Resume】Fixed progress list disappearing when switching tabs/pages; tasks continue running in background; breakpoint resume fully functional.",
+      "【Pangu One-Click Formatting】Integrated pangu for automatic spacing between Chinese/English/numbers in body text; titles/lists/tables/code blocks preserved as-is.",
+      "【Reasoning Model Fix】Fixed HTTP 400 error for DeepSeek-R1/Kimi and other reasoning models in multi-turn conversations; reasoning_content properly passed back to API.",
+      "【Web Search Restored】Restored web search settings entry with domestic search sources for Chinese users.",
+      "【Scroll & Context Leak Fix】Fixed writing view scroll lag; fixed AI outline context leaking across different books.",
+      "【Dismantling Result Display】Fixed dismantling tasks showing empty results after completion; toast prompts with 'View Results' button for all skill types.",
+      "【Pause/Cancel Fix】Fixed pause/cancel buttons unresponsive in dismantling library; immediate interrupt of running LLM requests; correct chunk state reset on pause.",
+    ],
+    zh: [
+      "【人物小传多Agent生成】多角色拆分并行生成，自动识别角色定位（男主/女主/配角/反派等），每个角色独立保存，彻底解决「无法自动拆分角色」问题",
+      "【拆文库断点续传完善】修复切换页面/切换Tab后提取进度消失问题，任务后台持续运行不中断，返回即可查看进度",
+      "【一键排版中英混排空格】接入pangu排版引擎，正文中英文、数字之间自动添加半角空格；标题/列表/表格/代码块保持原有格式",
+      "【推理模型多轮对话修复】彻底解决DeepSeek-R1、Kimi等思维模型第二轮对话HTTP 400报错，reasoning_content正确回传API",
+      "【恢复联网搜索功能】设置入口已恢复，接入国内搜索源，国内网络环境可正常使用",
+      "【写作滚动与上下文修复】修复写作界面滚动卡顿问题；修复AI大纲对话在切换书籍后上下文泄漏",
+      "【拆书结果显示修复】修复管道型拆书完成后结果区域为空问题，所有技能类型完成后弹出提示并可查看结果",
+      "【暂停/取消按钮修复】修复拆书库暂停/取消按钮点击无响应问题，点击立即中断正在运行的LLM请求；暂停后区块状态正确重置",
+    ],
+  },
+};
 
 const THREE_POINT_ZERO_ONE_CHANGELOG: ChangelogEntry = {
   version: "3.0.1",
@@ -866,7 +1401,21 @@ function isMergedOnePointRelease(version: string): boolean {
   return patch >= 8 && patch <= 32;
 }
 
-export const CHANGELOG: ChangelogEntry[] = [
+const CHANGELOG: ChangelogEntry[] = [
+  THREE_POINT_TWO_SEVEN_CHANGELOG,
+  THREE_POINT_TWO_SIX_CHANGELOG,
+  THREE_POINT_TWO_FIVE_CHANGELOG,
+  THREE_POINT_TWO_FOUR_CHANGELOG,
+  THREE_POINT_TWO_THREE_CHANGELOG,
+  THREE_POINT_TWO_TWO_CHANGELOG,
+  THREE_POINT_TWO_ONE_CHANGELOG,
+  THREE_POINT_TWO_ZERO_CHANGELOG,
+  THREE_POINT_ONE_NINE_CHANGELOG,
+  THREE_POINT_ONE_EIGHT_CHANGELOG,
+  THREE_POINT_ONE_SEVEN_CHANGELOG,
+  THREE_POINT_ONE_SIX_CHANGELOG,
+  THREE_POINT_ONE_FIVE_CHANGELOG,
+  THREE_POINT_ONE_TWO_CHANGELOG,
   {
     version: "1.0.7",
     date: "2026-06-02",
@@ -926,6 +1475,62 @@ export const CHANGELOG: ChangelogEntry[] = [
 ];
 
 export function currentVersionChangelog(version: string): ChangelogEntry[] {
+  if (version === THREE_POINT_TWO_THIRTEEN_CHANGELOG.version)
+    return [THREE_POINT_TWO_THIRTEEN_CHANGELOG];
+  if (version === THREE_POINT_TWO_TWELVE_CHANGELOG.version)
+    return [THREE_POINT_TWO_TWELVE_CHANGELOG];
+  if (version === THREE_POINT_TWO_ELEVEN_CHANGELOG.version)
+    return [THREE_POINT_TWO_ELEVEN_CHANGELOG];
+  if (version === THREE_POINT_TWO_TEN_CHANGELOG.version)
+    return [THREE_POINT_TWO_TEN_CHANGELOG];
+  if (version === THREE_POINT_TWO_NINE_CHANGELOG.version)
+    return [THREE_POINT_TWO_NINE_CHANGELOG];
+  if (version === THREE_POINT_TWO_EIGHT_CHANGELOG.version)
+    return [THREE_POINT_TWO_EIGHT_CHANGELOG];
+  if (version === THREE_POINT_TWO_SEVEN_CHANGELOG.version)
+    return [THREE_POINT_TWO_SEVEN_CHANGELOG];
+  if (version === THREE_POINT_TWO_SIX_CHANGELOG.version)
+    return [THREE_POINT_TWO_SIX_CHANGELOG];
+  if (version === THREE_POINT_TWO_FIVE_CHANGELOG.version)
+    return [THREE_POINT_TWO_FIVE_CHANGELOG];
+  if (version === THREE_POINT_TWO_FOUR_CHANGELOG.version)
+    return [THREE_POINT_TWO_FOUR_CHANGELOG];
+  if (version === THREE_POINT_TWO_THREE_CHANGELOG.version)
+    return [THREE_POINT_TWO_THREE_CHANGELOG];
+  if (version === THREE_POINT_TWO_TWO_CHANGELOG.version)
+    return [THREE_POINT_TWO_TWO_CHANGELOG];
+  if (version === THREE_POINT_TWO_ONE_CHANGELOG.version)
+    return [THREE_POINT_TWO_ONE_CHANGELOG];
+  if (version === THREE_POINT_TWO_ZERO_CHANGELOG.version)
+    return [THREE_POINT_TWO_ZERO_CHANGELOG];
+  if (version === THREE_POINT_ONE_NINE_CHANGELOG.version)
+    return [THREE_POINT_ONE_NINE_CHANGELOG];
+  if (version === THREE_POINT_ONE_EIGHT_CHANGELOG.version)
+    return [THREE_POINT_ONE_EIGHT_CHANGELOG];
+  if (version === THREE_POINT_ONE_SEVEN_CHANGELOG.version)
+    return [THREE_POINT_ONE_SEVEN_CHANGELOG];
+  if (version === THREE_POINT_ONE_SIX_CHANGELOG.version)
+    return [THREE_POINT_ONE_SIX_CHANGELOG];
+  if (version === THREE_POINT_ONE_TWO_CHANGELOG.version)
+    return [THREE_POINT_ONE_TWO_CHANGELOG];
+  if (version === THREE_POINT_ONE_ONE_CHANGELOG.version)
+    return [THREE_POINT_ONE_ONE_CHANGELOG];
+  if (version === THREE_POINT_ONE_ZERO_CHANGELOG.version)
+    return [THREE_POINT_ONE_ZERO_CHANGELOG];
+  if (version === THREE_POINT_ZERO_NINE_CHANGELOG.version)
+    return [THREE_POINT_ZERO_NINE_CHANGELOG];
+  if (version === THREE_POINT_ZERO_EIGHT_CHANGELOG.version)
+    return [THREE_POINT_ZERO_EIGHT_CHANGELOG];
+  if (version === THREE_POINT_ZERO_SEVEN_CHANGELOG.version)
+    return [THREE_POINT_ZERO_SEVEN_CHANGELOG];
+  if (version === THREE_POINT_ZERO_SIX_CHANGELOG.version)
+    return [THREE_POINT_ZERO_SIX_CHANGELOG];
+  if (version === THREE_POINT_ZERO_FIVE_CHANGELOG.version)
+    return [THREE_POINT_ZERO_FIVE_CHANGELOG];
+  if (version === THREE_POINT_ZERO_FOUR_CHANGELOG.version)
+    return [THREE_POINT_ZERO_FOUR_CHANGELOG];
+  if (version === THREE_POINT_ZERO_THREE_CHANGELOG.version)
+    return [THREE_POINT_ZERO_THREE_CHANGELOG];
   if (version === THREE_POINT_ZERO_ONE_CHANGELOG.version)
     return [THREE_POINT_ZERO_ONE_CHANGELOG];
   if (version === THREE_POINT_ZERO_ZERO_CHANGELOG.version)
@@ -1001,6 +1606,35 @@ export function currentVersionChangelog(version: string): ChangelogEntry[] {
 
 export function allChangelog(): ChangelogEntry[] {
   return [
+    THREE_POINT_TWO_THIRTEEN_CHANGELOG,
+    THREE_POINT_TWO_TWELVE_CHANGELOG,
+    THREE_POINT_TWO_ELEVEN_CHANGELOG,
+    THREE_POINT_TWO_TEN_CHANGELOG,
+    THREE_POINT_TWO_NINE_CHANGELOG,
+    THREE_POINT_TWO_EIGHT_CHANGELOG,
+    THREE_POINT_TWO_SEVEN_CHANGELOG,
+    THREE_POINT_TWO_SIX_CHANGELOG,
+    THREE_POINT_TWO_FIVE_CHANGELOG,
+    THREE_POINT_TWO_FOUR_CHANGELOG,
+    THREE_POINT_TWO_THREE_CHANGELOG,
+    THREE_POINT_TWO_TWO_CHANGELOG,
+    THREE_POINT_TWO_ONE_CHANGELOG,
+    THREE_POINT_TWO_ZERO_CHANGELOG,
+    THREE_POINT_ONE_NINE_CHANGELOG,
+    THREE_POINT_ONE_EIGHT_CHANGELOG,
+    THREE_POINT_ONE_SEVEN_CHANGELOG,
+    THREE_POINT_ONE_SIX_CHANGELOG,
+    THREE_POINT_ONE_FIVE_CHANGELOG,
+    THREE_POINT_ONE_TWO_CHANGELOG,
+    THREE_POINT_ONE_ONE_CHANGELOG,
+    THREE_POINT_ONE_ZERO_CHANGELOG,
+    THREE_POINT_ZERO_NINE_CHANGELOG,
+    THREE_POINT_ZERO_EIGHT_CHANGELOG,
+    THREE_POINT_ZERO_SEVEN_CHANGELOG,
+    THREE_POINT_ZERO_SIX_CHANGELOG,
+    THREE_POINT_ZERO_FIVE_CHANGELOG,
+    THREE_POINT_ZERO_FOUR_CHANGELOG,
+    THREE_POINT_ZERO_THREE_CHANGELOG,
     THREE_POINT_ZERO_ONE_CHANGELOG,
     THREE_POINT_ZERO_ZERO_CHANGELOG,
     TWO_POINT_TWO_THIRTY_SEVEN_CHANGELOG,
@@ -1034,7 +1668,25 @@ export function allChangelog(): ChangelogEntry[] {
     TWO_POINT_TWO_ZERO_CHANGELOG,
     TWO_POINT_ONE_ZERO_CHANGELOG,
     TWO_POINT_ZERO_CHANGELOG,
-    ...CHANGELOG.filter((entry) => !isMergedOnePointRelease(entry.version)),
+    ...CHANGELOG.filter(
+      (entry) =>
+        entry !== THREE_POINT_TWO_NINE_CHANGELOG &&
+        entry !== THREE_POINT_TWO_EIGHT_CHANGELOG &&
+        entry !== THREE_POINT_TWO_SEVEN_CHANGELOG &&
+        entry !== THREE_POINT_TWO_SIX_CHANGELOG &&
+        entry !== THREE_POINT_TWO_FIVE_CHANGELOG &&
+        entry !== THREE_POINT_TWO_FOUR_CHANGELOG &&
+        entry !== THREE_POINT_TWO_THREE_CHANGELOG &&
+        entry !== THREE_POINT_TWO_TWO_CHANGELOG &&
+        entry !== THREE_POINT_TWO_ONE_CHANGELOG &&
+        entry !== THREE_POINT_TWO_ZERO_CHANGELOG &&
+        entry !== THREE_POINT_ONE_NINE_CHANGELOG &&
+        entry !== THREE_POINT_ONE_EIGHT_CHANGELOG &&
+        entry !== THREE_POINT_ONE_SEVEN_CHANGELOG &&
+        entry !== THREE_POINT_ONE_SIX_CHANGELOG &&
+        entry !== THREE_POINT_ONE_FIVE_CHANGELOG &&
+        entry !== THREE_POINT_ONE_TWO_CHANGELOG &&
+        !isMergedOnePointRelease(entry.version),
+    ),
   ];
 }
-

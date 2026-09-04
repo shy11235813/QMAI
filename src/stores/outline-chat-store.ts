@@ -4,11 +4,19 @@ import { normalizePath } from "@/lib/path-utils"
 import type { AgentRunRecord } from "@/lib/agent/types"
 import type { ReferenceToken } from "@/lib/reference/types"
 import type { ContextHubSnapshotRef, SessionContextSummary } from "@/lib/context-hub/types"
-import { normalizeSessionContextSummary } from "@/lib/context-hub/session-summary"
+import {
+  isLegacySessionContextSummary,
+  normalizeSessionContextSummary,
+} from "@/lib/context-hub/session-summary"
+import {
+  normalizeContextUsageSnapshot,
+  type ContextUsageSnapshot,
+} from "@/lib/context-usage"
 import { useWikiStore } from "@/stores/wiki-store"
 import type { IntentClarityResult } from "@/lib/novel/outline-intent-clarity"
 import type { NextStepRecommendation } from "@/lib/novel/outline-next-step"
 import { isNovelGenerationRequestPackage, type NovelGenerationRequestPackage } from "@/lib/novel/novel-generation-request-package"
+import type { CharacterAgentResult } from "@/lib/novel/character-multi-agent"
 import {
   canStartConversationRun as canStartRun,
   failConversationRun as createFailedRunState,
@@ -79,17 +87,25 @@ export interface OutlineChatMessage {
   id: string
   role: "user" | "assistant"
   content: string
+  /** 发给模型的完整内容；与用户界面展示内容分离。 */
+  modelContent?: string
+  /** internal 消息参与模型历史，但不渲染为用户气泡。 */
+  visibility?: "visible" | "internal"
   sources?: string[]
   agentToolCalls?: AgentRunRecord["toolCalls"]
   multiAgentRun?: OutlineMultiAgentRunState
+  characterMultiAgentResults?: CharacterAgentResult[]
   showThinkingProcess?: boolean
   isAgentRunning?: boolean
   attachedReferences?: ReferenceToken[]
   intentPhase?: "intent_analysis" | "generation" | "waiting_user_input"
   intentClarityResult?: IntentClarityResult | null
+  intentProtocolError?: string
   nextStepRecommendation?: NextStepRecommendation | null
   novelGenerationRequest?: NovelGenerationRequestPackage
   contextHubSnapshot?: ContextHubSnapshotRef
+  /** Thinking-model chain-of-thought; must be replayed on subsequent turns. */
+  reasoning_content?: string
 }
 
 export interface OutlineChatConversation {
@@ -100,11 +116,13 @@ export interface OutlineChatConversation {
   messages: OutlineChatMessage[]
   modelId?: string
   contextSummary?: SessionContextSummary
+  lastContextUsage?: ContextUsageSnapshot
 }
 
 interface OutlineChatState {
   conversations: OutlineChatConversation[]
   activeConversationId: string | null
+  /** 仅承载生成过程中的运行状态提示文本；正文内容始终直接写入消息，不经过这里。 */
   streamingContents: Record<string, string>
   runStates: ConversationRunStates
   loaded: boolean
@@ -118,8 +136,8 @@ interface OutlineChatState {
   deleteConversation: (id: string) => void
   setConversationModel: (id: string, modelId: string) => void
   setConversationContextSummary: (id: string, contextSummary: SessionContextSummary) => void
+  setConversationContextUsage: (id: string, lastContextUsage: ContextUsageSnapshot | undefined) => void
   setStreamingContent: (conversationId: string, content: string) => void
-  appendStreamingContent: (conversationId: string, content: string) => void
   clearStreamingContent: (conversationId: string) => void
   getStreamingContent: (conversationId: string) => string
   startConversationRun: (id: string, runId: string) => boolean
@@ -309,14 +327,18 @@ export const useOutlineChatStore = create<OutlineChatState>((set, get) => {
     scheduleSave()
   },
 
+  setConversationContextUsage: (id, lastContextUsage) => {
+    const now = Date.now()
+    set((s) => ({
+      conversations: s.conversations.map((c) =>
+        c.id === id ? { ...c, lastContextUsage, updatedAt: now } : c
+      ),
+    }))
+    scheduleSave()
+  },
+
   setStreamingContent: (conversationId, content) => set((state) => ({
     streamingContents: { ...state.streamingContents, [conversationId]: content },
-  })),
-  appendStreamingContent: (conversationId, content) => set((state) => ({
-    streamingContents: {
-      ...state.streamingContents,
-      [conversationId]: (state.streamingContents[conversationId] ?? "") + content,
-    },
   })),
   clearStreamingContent: (conversationId) => set((state) => {
     const { [conversationId]: _, ...streamingContents } = state.streamingContents
@@ -387,9 +409,13 @@ export const useOutlineChatStore = create<OutlineChatState>((set, get) => {
         activeConversationId: string | null
         runStates?: ConversationRunStates
       }
+      const hasLegacyContextSummary = (data.conversations ?? []).some((conversation) => (
+        isLegacySessionContextSummary(conversation.contextSummary)
+      ))
       const conversations = (data.conversations ?? []).map((conversation) => ({
         ...conversation,
         contextSummary: normalizeSessionContextSummary(conversation.contextSummary),
+        lastContextUsage: normalizeContextUsageSnapshot(conversation.lastContextUsage),
         updatedAt: conversation.updatedAt ?? conversation.createdAt ?? Date.now(),
         messages: conversation.messages.map((message) => ({
           ...message,
@@ -426,6 +452,9 @@ export const useOutlineChatStore = create<OutlineChatState>((set, get) => {
         pendingReferenceTokens: [],
         loaded: true,
       })
+      if (hasLegacyContextSummary && generation === loadGeneration && getStoragePath() === path) {
+        await doSave(path, { conversations, activeConversationId, runStates })
+      }
     } catch {
       if (generation !== loadGeneration || getStoragePath() !== path) return
       set({

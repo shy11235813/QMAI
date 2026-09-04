@@ -1,6 +1,6 @@
 import { getStore } from "@/lib/web-store"
 import type { WikiProject } from "@/types/wiki"
-import type { LlmConfig, SearchApiConfig, EmbeddingConfig, MultimodalConfig, OutputLanguage, ProviderConfigs, ProxyConfig, ScheduledImportConfig, SourceWatchConfig, NovelConfig, RerankConfig } from "@/stores/wiki-store"
+import type { LlmConfig, SearchApiConfig, EmbeddingConfig, MultimodalConfig, OutputLanguage, ProviderConfigs, ProxyConfig, SourceWatchConfig, NovelConfig, RerankConfig } from "@/stores/wiki-store"
 import { DEFAULT_NOVEL_CONFIG, DEFAULT_RERANK_CONFIG } from "@/stores/wiki-store"
 import type { McpConfig } from "@/lib/mcp/config"
 import { normalizeMcpConfig } from "@/lib/mcp/config"
@@ -14,6 +14,21 @@ import {
 } from "@/lib/visual-style-settings"
 import { normalizePath } from "@/lib/path-utils"
 import { readFile, writeFile, fileExists } from "@/commands/fs"
+import {
+  normalizeProviderConfigs,
+  normalizeUserLlmConfig,
+} from "@/lib/llm-context-size"
+import { migrateLegacyCodexCliTimeoutMinutes } from "@/lib/codex-cli-timeout"
+import { migrateLegacyDefaultCodexCliModel } from "@/lib/codex-cli-model"
+import { CHAPTER_TARGET_CHARS_MAX, CHAPTER_TARGET_CHARS_MIN } from "@/lib/novel/deep-chapter-prompts"
+import {
+  isAiWorkflowMode,
+  isOutlineWorkflowMode,
+  resolveAiWorkflowMode,
+  resolveOutlineWorkflowMode,
+  type AiWorkflowMode,
+  type OutlineWorkflowMode,
+} from "@/lib/agent/workflow-mode"
 
 const RECENT_PROJECTS_KEY = "recentProjects"
 const LAST_PROJECT_KEY = "lastProject"
@@ -36,7 +51,7 @@ export async function saveLastProject(project: WikiProject): Promise<void> {
   await addToRecentProjects(project)
 }
 
-export async function addToRecentProjects(
+async function addToRecentProjects(
   project: WikiProject
 ): Promise<void> {
   const store = await getStore()
@@ -47,8 +62,90 @@ export async function addToRecentProjects(
 }
 
 const LLM_CONFIG_KEY = "llmConfig"
+// Separate markers per store slot: the two loaders run independently and in no
+// guaranteed order, so a shared marker would let whichever ran first cancel the
+// other's migration.
+const DEEPSEEK_WINDOW_MIGRATION_KEYS = {
+  llmConfig: "deepseekWindowMigratedV1.llmConfig",
+  providerConfigs: "deepseekWindowMigratedV1.providerConfigs",
+} as const
+const CODEX_TIMEOUT_MIGRATION_KEYS = {
+  llmConfig: "codexCliTimeoutMigratedV1.llmConfig",
+  providerConfigs: "codexCliTimeoutMigratedV1.providerConfigs",
+} as const
+const CODEX_MODEL_MIGRATION_KEYS = {
+  llmConfig: "codexCliModelMigratedV1.llmConfig",
+  providerConfigs: "codexCliModelMigratedV1.providerConfigs",
+} as const
+/** DeepSeek's official published context window. */
+const DEEPSEEK_OFFICIAL_CONTEXT_SIZE = 1_000_000
+/** Preset id whose configuration is known to target api.deepseek.com. */
+const DEEPSEEK_PRESET_ID = "deepseek"
+const CODEX_CLI_PRESET_ID = "codex-cli"
+
+function isDeepSeekOfficialEndpoint(endpoint: string | undefined): boolean {
+  return typeof endpoint === "string" && /api\.deepseek\.com/i.test(endpoint)
+}
+
+/**
+ * One-time lift of saved DeepSeek windows to the official 1M.
+ *
+ * The window used to be forced to 1M at request time, which hid whatever the
+ * user had actually saved. Now that the forcing is gone those stale values
+ * would take effect, so they get raised once — in the user's own settings,
+ * where they can see and change it. The marker makes this genuinely one-time:
+ * without it, anyone who deliberately lowered the window afterwards would find
+ * it raised again on every launch, which is the hardcoding we just removed.
+ *
+ * Scoped to DeepSeek's own endpoint. Third-party hosts serving DeepSeek models
+ * (Atlas Cloud, Ollama Cloud, Volcengine) set their own limits, and the 1M
+ * figure has no authority there.
+ */
+async function hasRunDeepSeekWindowMigration(
+  slot: keyof typeof DEEPSEEK_WINDOW_MIGRATION_KEYS,
+): Promise<boolean> {
+  const store = await getStore()
+  return (await store.get<boolean>(DEEPSEEK_WINDOW_MIGRATION_KEYS[slot])) === true
+}
+
+async function markDeepSeekWindowMigrationDone(
+  slot: keyof typeof DEEPSEEK_WINDOW_MIGRATION_KEYS,
+): Promise<void> {
+  const store = await getStore()
+  await store.set(DEEPSEEK_WINDOW_MIGRATION_KEYS[slot], true)
+}
+
+async function hasRunCodexTimeoutMigration(
+  slot: keyof typeof CODEX_TIMEOUT_MIGRATION_KEYS,
+): Promise<boolean> {
+  const store = await getStore()
+  return (await store.get<boolean>(CODEX_TIMEOUT_MIGRATION_KEYS[slot])) === true
+}
+
+async function markCodexTimeoutMigrationDone(
+  slot: keyof typeof CODEX_TIMEOUT_MIGRATION_KEYS,
+): Promise<void> {
+  const store = await getStore()
+  await store.set(CODEX_TIMEOUT_MIGRATION_KEYS[slot], true)
+}
+
+async function hasRunCodexModelMigration(
+  slot: keyof typeof CODEX_MODEL_MIGRATION_KEYS,
+): Promise<boolean> {
+  const store = await getStore()
+  return (await store.get<boolean>(CODEX_MODEL_MIGRATION_KEYS[slot])) === true
+}
+
+async function markCodexModelMigrationDone(
+  slot: keyof typeof CODEX_MODEL_MIGRATION_KEYS,
+): Promise<void> {
+  const store = await getStore()
+  await store.set(CODEX_MODEL_MIGRATION_KEYS[slot], true)
+}
 const AI_CHAT_MODEL_KEY = "aiChatModel"
 const AI_OUTLINE_MODEL_KEY = "aiOutlineModel"
+const AI_WORKFLOW_MODE_KEY = "aiWorkflowMode"
+const OUTLINE_WORKFLOW_MODE_KEY = "outlineWorkflowMode"
 let aiOutlineModelSaveRevision = 0
 let latestAiOutlineModel = ""
 const DEFAULT_LLM_MODEL_KEY = "defaultLlmModel"
@@ -57,12 +154,43 @@ const ACTIVE_PRESET_KEY = "activePresetId"
 
 export async function saveLlmConfig(config: LlmConfig): Promise<void> {
   const store = await getStore()
-  await store.set(LLM_CONFIG_KEY, config)
+  await store.set(LLM_CONFIG_KEY, normalizeUserLlmConfig(config))
 }
 
 export async function loadLlmConfig(): Promise<LlmConfig | null> {
   const store = await getStore()
-  return (await store.get<LlmConfig>(LLM_CONFIG_KEY)) ?? null
+  const saved = (await store.get<LlmConfig>(LLM_CONFIG_KEY)) ?? null
+  if (!saved) return null
+  let normalized = normalizeUserLlmConfig(saved)
+  if (!(await hasRunDeepSeekWindowMigration("llmConfig"))) {
+    if (
+      isDeepSeekOfficialEndpoint(normalized.customEndpoint)
+      && normalized.maxContextSize < DEEPSEEK_OFFICIAL_CONTEXT_SIZE
+    ) {
+      normalized = { ...normalized, maxContextSize: DEEPSEEK_OFFICIAL_CONTEXT_SIZE }
+    }
+    await markDeepSeekWindowMigrationDone("llmConfig")
+  }
+  if (!(await hasRunCodexTimeoutMigration("llmConfig"))) {
+    if (normalized.provider === "codex-cli") {
+      const codexCliTimeoutMinutes = migrateLegacyCodexCliTimeoutMinutes(
+        normalized.codexCliTimeoutMinutes,
+      )
+      if (codexCliTimeoutMinutes !== normalized.codexCliTimeoutMinutes) {
+        normalized = { ...normalized, codexCliTimeoutMinutes }
+      }
+    }
+    await markCodexTimeoutMigrationDone("llmConfig")
+  }
+  if (!(await hasRunCodexModelMigration("llmConfig"))) {
+    if (normalized.provider === "codex-cli") {
+      const model = migrateLegacyDefaultCodexCliModel(normalized.model)
+      if (model !== normalized.model) normalized = { ...normalized, model }
+    }
+    await markCodexModelMigrationDone("llmConfig")
+  }
+  if (normalized !== saved) await store.set(LLM_CONFIG_KEY, normalized)
+  return normalized
 }
 
 export async function saveAiChatModel(model: string): Promise<void> {
@@ -93,9 +221,32 @@ export async function loadAiOutlineModel(): Promise<string | null> {
   return (await store.get<string>(AI_OUTLINE_MODEL_KEY)) ?? null
 }
 
+export async function saveAiWorkflowMode(mode: AiWorkflowMode): Promise<void> {
+  const store = await getStore()
+  await store.set(AI_WORKFLOW_MODE_KEY, resolveAiWorkflowMode(mode))
+}
+
+export async function loadAiWorkflowMode(): Promise<AiWorkflowMode | null> {
+  const store = await getStore()
+  const saved = await store.get<unknown>(AI_WORKFLOW_MODE_KEY)
+  return isAiWorkflowMode(saved) ? saved : null
+}
+
+export async function saveOutlineWorkflowMode(mode: OutlineWorkflowMode): Promise<void> {
+  const store = await getStore()
+  await store.set(OUTLINE_WORKFLOW_MODE_KEY, resolveOutlineWorkflowMode(mode))
+}
+
+export async function loadOutlineWorkflowMode(): Promise<OutlineWorkflowMode | null> {
+  const store = await getStore()
+  const saved = await store.get<unknown>(OUTLINE_WORKFLOW_MODE_KEY)
+  return isOutlineWorkflowMode(saved) ? saved : null
+}
+
 export async function saveDefaultLlmModel(model: string): Promise<void> {
   const store = await getStore()
   await store.set(DEFAULT_LLM_MODEL_KEY, model)
+  await store.save()
 }
 
 export async function loadDefaultLlmModel(): Promise<string | null> {
@@ -105,12 +256,58 @@ export async function loadDefaultLlmModel(): Promise<string | null> {
 
 export async function saveProviderConfigs(configs: ProviderConfigs): Promise<void> {
   const store = await getStore()
-  await store.set(PROVIDER_CONFIGS_KEY, configs)
+  await store.set(PROVIDER_CONFIGS_KEY, normalizeProviderConfigs(configs))
 }
 
 export async function loadProviderConfigs(): Promise<ProviderConfigs | null> {
   const store = await getStore()
-  return (await store.get<ProviderConfigs>(PROVIDER_CONFIGS_KEY)) ?? null
+  const saved = (await store.get<ProviderConfigs>(PROVIDER_CONFIGS_KEY)) ?? null
+  if (!saved) return null
+  let normalized = normalizeProviderConfigs(saved)
+  if (!(await hasRunDeepSeekWindowMigration("providerConfigs"))) {
+    const deepseek = normalized[DEEPSEEK_PRESET_ID]
+    if (
+      deepseek
+      && deepseek.maxContextSize !== undefined
+      && deepseek.maxContextSize < DEEPSEEK_OFFICIAL_CONTEXT_SIZE
+    ) {
+      normalized = {
+        ...normalized,
+        [DEEPSEEK_PRESET_ID]: { ...deepseek, maxContextSize: DEEPSEEK_OFFICIAL_CONTEXT_SIZE },
+      }
+    }
+    await markDeepSeekWindowMigrationDone("providerConfigs")
+  }
+  if (!(await hasRunCodexTimeoutMigration("providerConfigs"))) {
+    const codex = normalized[CODEX_CLI_PRESET_ID]
+    if (codex) {
+      const codexCliTimeoutMinutes = migrateLegacyCodexCliTimeoutMinutes(
+        codex.codexCliTimeoutMinutes,
+      )
+      if (codexCliTimeoutMinutes !== codex.codexCliTimeoutMinutes) {
+        normalized = {
+          ...normalized,
+          [CODEX_CLI_PRESET_ID]: { ...codex, codexCliTimeoutMinutes },
+        }
+      }
+    }
+    await markCodexTimeoutMigrationDone("providerConfigs")
+  }
+  if (!(await hasRunCodexModelMigration("providerConfigs"))) {
+    const codex = normalized[CODEX_CLI_PRESET_ID]
+    if (codex) {
+      const model = migrateLegacyDefaultCodexCliModel(codex.model)
+      if (model !== codex.model) {
+        normalized = {
+          ...normalized,
+          [CODEX_CLI_PRESET_ID]: { ...codex, model },
+        }
+      }
+    }
+    await markCodexModelMigrationDone("providerConfigs")
+  }
+  if (normalized !== saved) await store.set(PROVIDER_CONFIGS_KEY, normalized)
+  return normalized
 }
 
 export async function saveActivePresetId(id: string | null): Promise<void> {
@@ -167,11 +364,6 @@ export async function saveMultimodalConfig(config: MultimodalConfig): Promise<vo
   await store.set(MULTIMODAL_KEY, config)
 }
 
-export async function loadMultimodalConfig(): Promise<MultimodalConfig | null> {
-  const store = await getStore()
-  return (await store.get<MultimodalConfig>(MULTIMODAL_KEY)) ?? null
-}
-
 // IMPORTANT: Keep this key in sync with the Rust setup hook
 // (src-tauri/src/proxy.rs), which reads this exact field name from
 // the same `app-state.json` store at app launch to translate the
@@ -181,49 +373,20 @@ const PROXY_CONFIG_KEY = "proxyConfig"
 export async function saveProxyConfig(config: ProxyConfig): Promise<void> {
   const store = await getStore()
   await store.set(PROXY_CONFIG_KEY, config)
-  // Force-flush to disk. The store is opened with `autoSave: true`,
-  // which is a 100ms debounce — not an immediate write. For most
-  // settings that's fine, but the proxy config is on the startup
-  // critical path: the Rust setup hook reads `app-state.json` on
-  // launch to apply HTTP_PROXY / HTTPS_PROXY / NO_PROXY. If the
-  // user saves and quits within the debounce window the disk
-  // value would lag behind in-memory, and the next launch would
-  // boot with the wrong proxy.
+  // Force-flush to disk. `set()` only schedules a 100ms debounce
+  // persist — not an immediate write. For most settings that's
+  // fine, but the proxy config is on the startup critical path:
+  // the Rust setup hook reads `app-state.json` on launch to apply
+  // HTTP_PROXY / HTTPS_PROXY / NO_PROXY. If the user saves and
+  // quits within the debounce window the disk value would lag
+  // behind in-memory, and the next launch would boot with the
+  // wrong proxy.
   await store.save()
 }
 
 export async function loadProxyConfig(): Promise<ProxyConfig | null> {
   const store = await getStore()
   return (await store.get<ProxyConfig>(PROXY_CONFIG_KEY)) ?? null
-}
-
-const SCHEDULED_IMPORT_KEY_PREFIX = "scheduledImportConfig:"
-
-function scheduledImportKey(projectPath: string): string {
-  return `${SCHEDULED_IMPORT_KEY_PREFIX}${normalizePath(projectPath)}`
-}
-
-const SCHEDULED_IMPORT_GLOBAL_KEY = "scheduledImportConfig"
-
-export async function saveScheduledImportConfig(projectPath: string, config: ScheduledImportConfig): Promise<void> {
-  const store = await getStore()
-  await store.set(scheduledImportKey(projectPath), config)
-  await store.save()
-}
-
-export async function loadScheduledImportConfig(projectPath: string): Promise<ScheduledImportConfig | null> {
-  const store = await getStore()
-  const perProject = await store.get<ScheduledImportConfig>(scheduledImportKey(projectPath))
-  if (perProject) return perProject
-  // Migrate from legacy global key (pre-0.4.8)
-  const legacy = await store.get<ScheduledImportConfig>(SCHEDULED_IMPORT_GLOBAL_KEY)
-  if (legacy) {
-    await store.set(scheduledImportKey(projectPath), legacy)
-    await store.delete(SCHEDULED_IMPORT_GLOBAL_KEY)
-    await store.save()
-    return legacy
-  }
-  return null
 }
 
 export async function removeFromRecentProjects(
@@ -271,27 +434,7 @@ export async function saveOutputLanguage(lang: OutputLanguage, projectId?: strin
   await store.set(OUTPUT_LANGUAGE_KEY, lang)
 }
 
-export async function loadOutputLanguage(projectId?: string): Promise<OutputLanguage | null> {
-  const store = await getStore()
-  if (projectId) {
-    const projectLanguages = await store.get<Record<string, OutputLanguage>>(PROJECT_OUTPUT_LANGUAGE_KEY)
-    return projectLanguages?.[projectId] ?? null
-  }
-  return (await store.get<OutputLanguage>(OUTPUT_LANGUAGE_KEY)) ?? null
-}
-
-export async function saveProjectFileSyncEnabled(enabled: boolean, projectId?: string): Promise<void> {
-  const store = await getStore()
-  if (projectId) {
-    const existing = (await store.get<Record<string, boolean>>(PROJECT_FILE_SYNC_KEY)) ?? {}
-    await store.set(PROJECT_FILE_SYNC_KEY, { ...existing, [projectId]: enabled })
-    return
-  }
-  const existing = (await store.get<Record<string, boolean>>(PROJECT_FILE_SYNC_KEY)) ?? {}
-  await store.set(PROJECT_FILE_SYNC_KEY, { ...existing, default: enabled })
-}
-
-export async function loadProjectFileSyncEnabled(projectId?: string): Promise<boolean> {
+async function loadProjectFileSyncEnabled(projectId?: string): Promise<boolean> {
   const store = await getStore()
   const settings = await store.get<Record<string, boolean>>(PROJECT_FILE_SYNC_KEY)
   if (projectId && settings && typeof settings[projectId] === "boolean") {
@@ -368,26 +511,6 @@ const PROJECT_NOVEL_MODE_KEY = "projectNovelModes"
 const REVISION_FEEDBACK_WINDOW_CONFIG_KEY = "revisionFeedbackWindowConfig"
 const PROJECT_REVISION_FEEDBACK_WINDOW_CONFIG_KEY = "projectRevisionFeedbackWindowConfigs"
 
-export async function saveNovelMode(mode: boolean, projectId?: string, projectPath?: string): Promise<void> {
-  const store = await getStore()
-  if (projectId) {
-    const existing = (await store.get<Record<string, boolean>>(PROJECT_NOVEL_MODE_KEY)) ?? {}
-    await store.set(PROJECT_NOVEL_MODE_KEY, { ...existing, [projectId]: mode })
-  }
-  await store.set(NOVEL_MODE_KEY, mode)
-  if (projectPath) {
-    try {
-      const { saveNovelProjectMeta, loadNovelProjectMeta } = await import("@/lib/novel/project-meta")
-      const existing = await loadNovelProjectMeta(projectPath)
-      if (existing) {
-        await saveNovelProjectMeta(projectPath, { ...existing, novelMode: mode })
-      }
-    } catch {
-      // non-critical
-    }
-  }
-}
-
 export async function loadNovelMode(projectId?: string, projectPath?: string): Promise<boolean | null> {
   if (projectPath) {
     try {
@@ -411,7 +534,7 @@ export async function loadNovelMode(projectId?: string, projectPath?: string): P
   return (await store.get<boolean>(NOVEL_MODE_KEY)) ?? null
 }
 
-export interface RevisionFeedbackWindowConfig {
+interface RevisionFeedbackWindowConfig {
   currentChapterIncludeShouldImprove: boolean
   previousChapterCarryEnabled: boolean
   lookbackChapterCount: number
@@ -510,27 +633,36 @@ function novelConfigFilePath(projectPath: string): string {
 }
 
 export async function saveNovelConfig(config: NovelConfig, projectId?: string, projectPath?: string): Promise<void> {
+  const normalized = normalizeNovelConfig(config)
+  if (!normalized) return
   const store = await getStore()
   if (projectId) {
     const existing = (await store.get<Record<string, NovelConfig>>(PROJECT_NOVEL_CONFIG_KEY)) ?? {}
-    await store.set(PROJECT_NOVEL_CONFIG_KEY, { ...existing, [projectId]: config })
+    await store.set(PROJECT_NOVEL_CONFIG_KEY, { ...existing, [projectId]: normalized })
   }
-  await store.set(NOVEL_CONFIG_KEY, config)
+  await store.set(NOVEL_CONFIG_KEY, normalized)
   if (projectPath) {
     try {
-      await writeFile(novelConfigFilePath(projectPath), JSON.stringify(config, null, 2))
+      await writeFile(novelConfigFilePath(projectPath), JSON.stringify(normalized, null, 2))
     } catch {
       // non-critical
     }
   }
 }
 
+function rawHasDefaultLlmModel(raw: unknown): boolean {
+  return !!raw && typeof raw === "object" && Object.prototype.hasOwnProperty.call(raw, "defaultLlmModel")
+}
+
 async function maybeMigrateLegacyDefaultLlmModel(
   config: NovelConfig,
   projectId?: string,
   projectPath?: string,
+  rawHasField = false,
 ): Promise<NovelConfig> {
-  if (config.defaultLlmModel.trim()) return config
+  // Empty string is a real user choice: 「跟随聊天模型」. Only fill from the
+  // old global slot when the saved object never had this field at all.
+  if (rawHasField || config.defaultLlmModel.trim()) return config
   const legacyGlobal = await loadDefaultLlmModel()
   if (!legacyGlobal?.trim()) return config
   const migrated = { ...config, defaultLlmModel: legacyGlobal.trim() }
@@ -544,9 +676,15 @@ export async function loadNovelConfig(projectId?: string, projectPath?: string):
       const filePath = novelConfigFilePath(projectPath)
       if (await fileExists(filePath)) {
         const raw = await readFile(filePath)
-        const config = normalizeNovelConfig(JSON.parse(raw))
+        const parsed: unknown = JSON.parse(raw)
+        const config = normalizeNovelConfig(parsed as Partial<NovelConfig>)
         if (!config) return null
-        return maybeMigrateLegacyDefaultLlmModel(config, projectId, projectPath)
+        return maybeMigrateLegacyDefaultLlmModel(
+          config,
+          projectId,
+          projectPath,
+          rawHasDefaultLlmModel(parsed),
+        )
       }
     } catch {
       // fall through to global store
@@ -554,14 +692,17 @@ export async function loadNovelConfig(projectId?: string, projectPath?: string):
   }
   const store = await getStore()
   let config: NovelConfig | null = null
+  let storedRaw: unknown
   if (projectId) {
     const projectConfigs = await store.get<Record<string, NovelConfig>>(PROJECT_NOVEL_CONFIG_KEY)
     if (projectConfigs && projectConfigs[projectId]) {
+      storedRaw = projectConfigs[projectId]
       config = normalizeNovelConfig(projectConfigs[projectId])
     }
   }
   if (!config) {
-    config = normalizeNovelConfig(await store.get<NovelConfig>(NOVEL_CONFIG_KEY))
+    storedRaw = await store.get<NovelConfig>(NOVEL_CONFIG_KEY)
+    config = normalizeNovelConfig(storedRaw as NovelConfig)
   }
   if (config && projectPath) {
     try {
@@ -571,7 +712,12 @@ export async function loadNovelConfig(projectId?: string, projectPath?: string):
     }
   }
   if (!config) return null
-  return maybeMigrateLegacyDefaultLlmModel(config, projectId, projectPath)
+  return maybeMigrateLegacyDefaultLlmModel(
+    config,
+    projectId,
+    projectPath,
+    rawHasDefaultLlmModel(storedRaw),
+  )
 }
 
 const RERANK_CONFIG_KEY = "rerankConfig"
@@ -710,15 +856,17 @@ function normalizeNovelConfig(
 ): NovelConfig | null {
   if (!config) return null
   return {
-    contextTokenBudget: Math.max(0, config.contextTokenBudget ?? DEFAULT_NOVEL_CONFIG.contextTokenBudget),
+    contextTokenBudget: 0,
     recentSummaryWindow: Math.max(1, Math.min(30, config.recentSummaryWindow ?? DEFAULT_NOVEL_CONFIG.recentSummaryWindow)),
     searchTopK: Math.max(1, Math.min(20, config.searchTopK ?? DEFAULT_NOVEL_CONFIG.searchTopK)),
-    chapterTargetChars: Math.max(500, Math.min(20000, config.chapterTargetChars ?? DEFAULT_NOVEL_CONFIG.chapterTargetChars)),
+    chapterTargetChars: Math.max(
+      CHAPTER_TARGET_CHARS_MIN,
+      Math.min(CHAPTER_TARGET_CHARS_MAX, config.chapterTargetChars ?? DEFAULT_NOVEL_CONFIG.chapterTargetChars),
+    ),
     autoIngestOnSave: config.autoIngestOnSave ?? DEFAULT_NOVEL_CONFIG.autoIngestOnSave,
     autoExtractOnImport: config.autoExtractOnImport ?? DEFAULT_NOVEL_CONFIG.autoExtractOnImport,
-    reviewBeforeSave: config.reviewBeforeSave ?? DEFAULT_NOVEL_CONFIG.reviewBeforeSave,
     deepPreviousChaptersAnalysis: config.deepPreviousChaptersAnalysis ?? DEFAULT_NOVEL_CONFIG.deepPreviousChaptersAnalysis,
-    deepChapterReview: config.deepChapterReview ?? DEFAULT_NOVEL_CONFIG.deepChapterReview,
+    writingWebSearchEnabled: config.writingWebSearchEnabled ?? DEFAULT_NOVEL_CONFIG.writingWebSearchEnabled,
     reviewReasoningEffort: config.reviewReasoningEffort ?? DEFAULT_NOVEL_CONFIG.reviewReasoningEffort,
     defaultLlmModel: config.defaultLlmModel ?? DEFAULT_NOVEL_CONFIG.defaultLlmModel,
     writingModel: config.writingModel ?? DEFAULT_NOVEL_CONFIG.writingModel,
@@ -752,14 +900,36 @@ function normalizeRerankConfig(
 }
 
 const LAST_READ_CHAPTER_KEY = "lastReadChapter"
+const PROJECT_LAST_READ_CHAPTER_KEY = "projectLastReadChapters"
 
-export async function saveLastReadChapter(chapterPath: string): Promise<void> {
+export async function saveLastReadChapter(
+  chapterPath: string,
+  projectId?: string,
+): Promise<void> {
   const store = await getStore()
+  if (projectId) {
+    const existing =
+      (await store.get<Record<string, string>>(PROJECT_LAST_READ_CHAPTER_KEY)) ?? {}
+    await store.set(PROJECT_LAST_READ_CHAPTER_KEY, {
+      ...existing,
+      [projectId]: chapterPath,
+    })
+  }
+  // Keep legacy global key as a best-effort fallback for older backups/readers.
   await store.set(LAST_READ_CHAPTER_KEY, chapterPath)
 }
 
-export async function loadLastReadChapter(): Promise<string | null> {
+export async function loadLastReadChapter(projectId?: string): Promise<string | null> {
   const store = await getStore()
+  if (projectId) {
+    const projectChapters =
+      await store.get<Record<string, string>>(PROJECT_LAST_READ_CHAPTER_KEY)
+    const projectPath = projectChapters?.[projectId]
+    if (typeof projectPath === "string" && projectPath) {
+      return projectPath
+    }
+  }
+  // Legacy global key: callers must verify the path belongs to the opened project.
   const path = await store.get<string>(LAST_READ_CHAPTER_KEY)
   return path ?? null
 }

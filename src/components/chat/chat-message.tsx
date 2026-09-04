@@ -27,7 +27,8 @@ import {
 } from "lucide-react";
 import { useWikiStore } from "@/stores/wiki-store";
 import { readFile } from "@/commands/fs";
-import { normalizePath, getFileName } from "@/lib/path-utils";
+import { normalizePath } from "@/lib/path-utils";
+import { resolveCitedPagePath } from "@/lib/resolve-cited-page-path";
 import { refreshProjectState } from "@/lib/project-refresh";
 import { getLastQueryPages } from "@/components/chat/chat-shared";
 import { FileEditPreview } from "@/components/chat/file-edit-preview";
@@ -38,6 +39,8 @@ import { ReferenceChip } from "@/components/reference/ReferenceChip";
 import type { DisplayMessage } from "@/stores/chat-store";
 import { ContextTracePanel } from "@/components/chat/context-trace-panel";
 import { ContextHubDetails } from "@/components/common/context-hub-details";
+import { getStreamingTailDisplay } from "@/components/common/streaming-display-text";
+import { parseContextHubSnapshotRef } from "@/lib/context-hub/types";
 
 import { convertLatexToUnicode } from "@/lib/latex-to-unicode";
 import { resolveMarkdownImageSrc } from "@/lib/markdown-image-resolver";
@@ -61,7 +64,11 @@ interface ChatMessageProps {
   onRegenerate?: () => void;
   novelMode?: boolean;
   projectPath?: string | null;
-  onSaveAsChapter?: (content: string) => void;
+  onSaveAsChapter?: (
+    messageId: string,
+    content: string,
+    toolCalls?: Array<{ name: string; result?: string; status?: string }>,
+  ) => void;
   onContinueNextChapter?: () => void;
   onContinueUnfinished?: () => void;
   onSaveAsDraft?: (content: string) => void;
@@ -113,8 +120,11 @@ export function ChatMessage({
     onContinueUnfinished &&
     canContinueUnfinishedDeepChapter(message.content),
   );
+  const currentContextHubSnapshot = message.contextHubSnapshot
+    ? parseContextHubSnapshotRef(message.contextHubSnapshot)
+    : null;
   const hasContextTrace = Boolean(
-    message.contextHubSnapshot ||
+    currentContextHubSnapshot ||
     (message.contextTrace &&
       (message.contextTrace.toolCalls.length > 0 ||
         message.contextTrace.contextInfo)),
@@ -216,7 +226,9 @@ export function ChatMessage({
             {novelMode && isLastAssistant && onSaveAsChapter && (
               <button
                 type="button"
-                onClick={() => onSaveAsChapter(message.content)}
+                onClick={() =>
+                  onSaveAsChapter(message.id, message.content, message.agentToolCalls)
+                }
                 disabled={isSaving}
                 className="rounded border border-border px-2 py-0.5 text-[11px] text-foreground hover:bg-accent disabled:opacity-50"
               >
@@ -245,7 +257,10 @@ export function ChatMessage({
               </button>
             )}
             {(hovered || (novelMode && isLastAssistant)) && (
-              <CopyButton content={message.content} />
+              <CopyButton
+                content={message.content}
+                toolCalls={message.agentToolCalls}
+              />
             )}
             {isLastAssistant && onRegenerate && (
               <button
@@ -278,22 +293,21 @@ export function ChatMessage({
         {isAssistant &&
           !message.discarded &&
           contextTraceExpanded &&
-          (message.contextTrace || message.contextHubSnapshot) && (
+          (message.contextTrace || currentContextHubSnapshot) && (
             <div className="mt-1">
               {message.contextTrace ? (
                 <ContextTracePanel
                   trace={message.contextTrace}
-                  contextHubSnapshot={message.contextHubSnapshot}
+                  contextHubSnapshot={currentContextHubSnapshot ?? undefined}
                   projectPath={projectPath}
                   onRebuildRetrievalIndex={onRebuildRetrievalIndex}
                   retrievalIndexHasIndex={retrievalIndexHasIndex}
                   isRebuildingRetrievalIndex={isRebuildingRetrievalIndex}
                   lastRebuildResult={lastRebuildRetrievalResult}
                 />
-              ) : message.contextHubSnapshot ? (
+              ) : currentContextHubSnapshot ? (
                 <ContextHubDetails
-                  reference={message.contextHubSnapshot}
-                  projectPath={projectPath}
+                  reference={currentContextHubSnapshot}
                 />
               ) : null}
             </div>
@@ -306,25 +320,43 @@ export function ChatMessage({
   );
 }
 
-function CopyButton({ content }: { content: string }) {
+function CopyButton({
+  content,
+  toolCalls,
+}: {
+  content: string;
+  toolCalls?: ToolCallRecord[];
+}) {
   const [copied, setCopied] = useState(false);
+  const copyable = useMemo(
+    () => getCopyableAssistantContent(content, { toolCalls }),
+    [content, toolCalls],
+  );
+  const hasRecoveredChapterBody =
+    Boolean(copyable) &&
+    (/^出错：/.test(content.trim()) || content.includes("\n\n出错："));
 
   const handleCopy = useCallback(async () => {
-    const clean = getCopyableAssistantContent(content);
-    await navigator.clipboard.writeText(clean);
+    if (!copyable) return;
+    await navigator.clipboard.writeText(copyable);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
-  }, [content]);
+  }, [copyable]);
 
   return (
     <button
       type="button"
       onClick={handleCopy}
-      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors"
-      title="复制到剪贴板"
+      disabled={!copyable}
+      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors disabled:opacity-40"
+      title={
+        hasRecoveredChapterBody
+          ? "复制已完成的章节正文（不含错误信息）"
+          : "复制到剪贴板"
+      }
     >
       {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-      {copied ? "已复制" : "复制"}
+      {copied ? "已复制" : hasRecoveredChapterBody ? "复制正文" : "复制"}
     </button>
   );
 }
@@ -422,40 +454,25 @@ function CitedReferencesPanel({
     let cancelled = false;
     Promise.all(
       citedPages.map(async (page) => {
-        // Try the path verbatim first, then the same fallback set
-        // the click-handler uses below — keeps "is the file on
-        // disk" check consistent across the panel.
-        const id = getFileName(
-          page.path.replace(/^wiki\//, "").replace(/\.md$/, ""),
-        );
-        const candidates = [
-          `${pp}/${page.path}`,
-          `${pp}/wiki/entities/${id}.md`,
-          `${pp}/wiki/concepts/${id}.md`,
-          `${pp}/wiki/sources/${id}.md`,
-          `${pp}/wiki/queries/${id}.md`,
-          `${pp}/wiki/synthesis/${id}.md`,
-          `${pp}/wiki/comparisons/${id}.md`,
-          `${pp}/wiki/${id}.md`,
-        ];
-        for (const candidate of candidates) {
-          try {
-            const text = await readFile(candidate);
-            // Reset stateful regex.lastIndex by `new RegExp(...)` —
-            // module-level `g` regexes carry state across calls
-            // and would skip matches on the second invocation.
-            const re = new RegExp(CITED_IMAGE_RE.source, CITED_IMAGE_RE.flags);
-            const matches = [...text.matchAll(re)];
-            const info: CitedImageInfo = {
-              count: matches.length,
-              firstUrl: matches.length > 0 ? matches[0][1] : null,
-            };
-            return [page.path, info] as const;
-          } catch {
-            // try next candidate
-          }
+        // Same resolver the click-handler uses — nested outlines and
+        // wiki/QM aliases stay consistent across the panel.
+        const resolved = await resolveCitedPagePath(pp, page.path);
+        if (!resolved) return [page.path, { count: 0, firstUrl: null }] as const;
+        try {
+          const text = await readFile(resolved);
+          // Reset stateful regex.lastIndex by `new RegExp(...)` —
+          // module-level `g` regexes carry state across calls
+          // and would skip matches on the second invocation.
+          const re = new RegExp(CITED_IMAGE_RE.source, CITED_IMAGE_RE.flags);
+          const matches = [...text.matchAll(re)];
+          const info: CitedImageInfo = {
+            count: matches.length,
+            firstUrl: matches.length > 0 ? matches[0][1] : null,
+          };
+          return [page.path, info] as const;
+        } catch {
+          return [page.path, { count: 0, firstUrl: null }] as const;
         }
-        return [page.path, { count: 0, firstUrl: null }] as const;
       }),
     ).then((entries) => {
       if (cancelled) return;
@@ -542,29 +559,14 @@ function CitedReferencesPanel({
           const openCitedPage = async () => {
             if (!project) return;
             const pp = normalizePath(project.path);
-            const id = getFileName(
-              page.path.replace(/^wiki\//, "").replace(/\.md$/, ""),
-            );
-            const candidates = [
-              `${pp}/${page.path}`,
-              `${pp}/wiki/entities/${id}.md`,
-              `${pp}/wiki/concepts/${id}.md`,
-              `${pp}/wiki/sources/${id}.md`,
-              `${pp}/wiki/queries/${id}.md`,
-              `${pp}/wiki/synthesis/${id}.md`,
-              `${pp}/wiki/comparisons/${id}.md`,
-              `${pp}/wiki/${id}.md`,
-            ];
-            for (const candidate of candidates) {
-              try {
-                await readFile(candidate);
-                setSelectedFile(candidate);
-                return;
-              } catch {
-                // try next
-              }
+            const resolved = await resolveCitedPagePath(pp, page.path);
+            if (resolved) {
+              setSelectedFile(resolved);
+              return;
             }
-            setSelectedFile(`${pp}/${page.path}`);
+            // Do not fall back to invented shallow paths like
+            // wiki/chapters/第40章.md — they are usually wrong and only
+            // produce "No such file". Folder citations (章纲/卷纲) stay closed.
           };
           return (
             // Outer is a div, NOT a button — we have two click
@@ -987,18 +989,32 @@ function formatThinkingForDisplay(content: string): string {
 function StreamingWorkflowBlock({ content }: { content: string }) {
   const displayContent = useMemo(() => formatThinkingForDisplay(content), [content])
   const { title } = useMemo(() => getThinkingBlockMeta(content, true), [content])
+  const display = useMemo(
+    () => getStreamingTailDisplay(displayContent, true),
+    [displayContent],
+  )
   const scrollRef = useRef<HTMLDivElement>(null)
   const userScrolledUpRef = useRef(false)
   const lastScrollTopRef = useRef(0)
+  const scrollFrameRef = useRef<number | null>(null)
 
   useEffect(() => {
     const container = scrollRef.current
-    if (!container) return
-    if (!userScrolledUpRef.current) {
-      container.scrollTop = container.scrollHeight
-      lastScrollTopRef.current = container.scrollTop
+    if (!container || userScrolledUpRef.current) return
+    if (scrollFrameRef.current != null) cancelAnimationFrame(scrollFrameRef.current)
+    scrollFrameRef.current = requestAnimationFrame(() => {
+      scrollFrameRef.current = null
+      if (!scrollRef.current || userScrolledUpRef.current) return
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight
+      lastScrollTopRef.current = scrollRef.current.scrollTop
+    })
+    return () => {
+      if (scrollFrameRef.current != null) {
+        cancelAnimationFrame(scrollFrameRef.current)
+        scrollFrameRef.current = null
+      }
     }
-  }, [displayContent])
+  }, [display.text])
 
   useEffect(() => {
     const container = scrollRef.current
@@ -1015,7 +1031,7 @@ function StreamingWorkflowBlock({ content }: { content: string }) {
       }
       lastScrollTopRef.current = currentScrollTop
     }
-    container.addEventListener("scroll", handleScroll)
+    container.addEventListener("scroll", handleScroll, { passive: true })
     return () => container.removeEventListener("scroll", handleScroll)
   }, [])
 
@@ -1027,9 +1043,12 @@ function StreamingWorkflowBlock({ content }: { content: string }) {
       </div>
       <div
         ref={scrollRef}
-        className="w-full min-w-0 max-h-72 overflow-y-auto overflow-x-hidden pr-1 text-xs text-blue-800/70 dark:text-blue-300/60 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]"
+        className="w-full min-w-0 max-h-72 overflow-y-auto overflow-x-hidden pr-1 text-xs text-blue-800/70 dark:text-blue-300/60 leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] [contain:content]"
       >
-        {displayContent}
+        {display.truncated ? (
+          <div className="mb-1 text-[11px] text-blue-700/60 dark:text-blue-400/60">…上文已省略</div>
+        ) : null}
+        {display.text}
         <span className="text-blue-500"><StreamingSpinner /></span>
       </div>
     </div>
@@ -1050,7 +1069,7 @@ function WorkflowBlock({ content }: { content: string }) {
           <span className="text-[10px] text-blue-600/60 dark:text-blue-500/60">{stageCount} 个阶段</span>
         )}
       </div>
-      <div className="w-full min-w-0 max-h-72 overflow-y-auto overflow-x-hidden border-t border-blue-500/20 px-2.5 py-2 pr-1 text-xs text-blue-800/80 dark:text-blue-300/70 whitespace-pre-wrap leading-relaxed [overflow-wrap:anywhere]">
+      <div className="w-full min-w-0 max-h-72 overflow-y-auto overflow-x-hidden border-t border-blue-500/20 px-2.5 py-2 pr-1 text-xs text-blue-800/80 dark:text-blue-300/70 whitespace-pre-wrap leading-relaxed [overflow-wrap:anywhere] [contain:content]">
         {displayContent}
       </div>
     </div>

@@ -1,8 +1,15 @@
 import type { PrePlugin, PrePluginInput, PrePluginOutput } from "../pipeline"
-import { resolveAiWorkflowMode, type AiWorkflowMode, type LegacyAiWorkflowMode } from "../workflow-mode"
+import { resolveAiWorkflowMode, type AiWorkflowMode } from "../workflow-mode"
 import type { NovelTaskIntent } from "@/lib/novel/task-router"
 import type { SkillKind, SkillStage, UserSkill } from "@/lib/novel/skill-library"
 import { filterSkillsForSkillRoute, filterSkillsForSkillRoutes, inferSkillRoute, type SkillRoute } from "@/lib/novel/skill-route"
+import {
+  collectExplicitSkills,
+  getOutlineSkillNames,
+  getWritingSkillNames,
+  resolveAvailableSkillsByNames,
+  uniqueSkillsById,
+} from "@/lib/novel/skill-route-registry"
 
 const WRITING_INTENTS = new Set<NovelTaskIntent>([
   "write_chapter",
@@ -37,7 +44,7 @@ const STRICT_WRITING_SKILL_NAMES = [
   "结尾钩子",
 ]
 
-const FAST_WRITING_SKILL_NAMES = ["正文输出协议", "去AI味"]
+const FAST_WRITING_SKILL_NAMES = ["正文输出协议", "基础去AI味"]
 
 const EXCLUDED_FROM_FALLBACK = ["去AI味"]
 const OUTLINE_SUPPORT_ROUTES: SkillRoute[] = [
@@ -61,11 +68,23 @@ export function createSelectSkillsPlugin(): PrePlugin {
       if (!route) return { selectedSkills: [] }
 
       const availableSkills = input.availableSkills ?? []
-      if (availableSkills.length === 0) return { selectedSkills: [] }
-
       const mode = resolveAiWorkflowMode(input.aiWorkflowMode)
+      const deterministicNames = route.intent === "generate_outline"
+        ? getOutlineSkillNames(input.userMessage)
+        : getWritingSkillNames(route.intent, input.userMessage)
+      const explicitSkills = uniqueSkillsById([
+        ...(input.selectedSkills ?? []),
+        ...collectExplicitSkills(availableSkills, input.userMessage),
+      ])
+      const routedSkills = selectSkillsForRoute(availableSkills, route.intent, mode, input.userMessage)
+      const selectedSkills = uniqueSkillsById([...explicitSkills, ...routedSkills])
       return {
-        selectedSkills: selectSkillsForRoute(availableSkills, route.intent, mode),
+        selectedSkills,
+        missingSkillNames: deterministicNames.length > 0
+          ? resolveAvailableSkillsByNames(mode === "fast"
+              ? availableSkills
+              : availableSkills.filter((skill) => skill.modes.includes(mode)), deterministicNames).missingNames
+          : [],
       }
     },
   }
@@ -74,35 +93,40 @@ export function createSelectSkillsPlugin(): PrePlugin {
 export function selectSkillsForRoute(
   skills: UserSkill[],
   intent: NovelTaskIntent,
-  mode: LegacyAiWorkflowMode,
+  mode: AiWorkflowMode,
+  requestText = "",
 ): UserSkill[] {
-  const resolvedMode = resolveAiWorkflowMode(mode)
-  if (resolvedMode === "fast") return []
+  if (mode === "fast") return []
 
-  const modeSkills = skills.filter((skill) => skill.modes.includes(resolvedMode))
+  const modeSkills = skills.filter((skill) => skill.modes.includes(mode))
   if (modeSkills.length === 0) return []
 
   if (WRITING_INTENTS.has(intent)) {
-    return selectWritingSkills(modeSkills, resolvedMode)
+    return selectWritingSkills(modeSkills, mode, intent, requestText)
   }
 
   if (intent === "generate_outline") {
-    return selectOutlineSkills(modeSkills, resolvedMode)
+    const routedNames = getOutlineSkillNames(requestText)
+    if (routedNames.length > 0) {
+      const routed = resolveAvailableSkillsByNames(modeSkills, routedNames).skills
+      if (routed.length > 0) return routed
+    }
+    return selectOutlineSkills(modeSkills, mode)
   }
 
   if (REVIEW_INTENTS.has(intent)) {
-    return selectByShape(modeSkills, resolvedMode, {
+    return selectByShape(modeSkills, mode, {
       kinds: ["review", "knowledge", "output"],
       stages: ["review", "output"],
-      limit: resolvedMode === "strict" ? 8 : 5,
+      limit: mode === "strict" ? 8 : 5,
     })
   }
 
   if (QUERY_INTENTS.has(intent)) {
-    return selectByShape(modeSkills, resolvedMode, {
+    return selectByShape(modeSkills, mode, {
       kinds: ["knowledge", "review", "output"],
       stages: ["planning", "review", "output"],
-      limit: resolvedMode === "strict" ? 6 : 3,
+      limit: mode === "strict" ? 6 : 3,
     })
   }
 
@@ -131,17 +155,25 @@ function selectOutlineSkills(skills: UserSkill[], mode: Exclude<AiWorkflowMode, 
   return selectByShape(skills, mode, options)
 }
 
-function selectWritingSkills(skills: UserSkill[], mode: Exclude<AiWorkflowMode, "fast">): UserSkill[] {
+function selectWritingSkills(
+  skills: UserSkill[],
+  mode: Exclude<AiWorkflowMode, "fast">,
+  intent: NovelTaskIntent,
+  requestText: string,
+): UserSkill[] {
   const writingSkills = skills.filter((skill) => {
     const route = inferSkillRoute(skill)
     return route === "writing" || route === null
   })
   const scopedSkills = writingSkills.length > 0 ? writingSkills : skills
+  const primaryNames = getWritingSkillNames(intent, requestText)
+  const supportNames = mode === "strict" ? STRICT_WRITING_SKILL_NAMES : FAST_WRITING_SKILL_NAMES
+  const preferredNames = [...primaryNames, ...supportNames]
   if (mode === "standard") {
-    return selectPreferredNames(scopedSkills, FAST_WRITING_SKILL_NAMES, 3, false)
+    return selectPreferredNames(scopedSkills, preferredNames, Math.max(3, primaryNames.length + 2), false)
   }
   if (mode === "strict") {
-    return selectPreferredNames(scopedSkills, STRICT_WRITING_SKILL_NAMES, 12)
+    return selectPreferredNames(scopedSkills, preferredNames, 14)
   }
   return []
 }
@@ -149,7 +181,7 @@ function selectWritingSkills(skills: UserSkill[], mode: Exclude<AiWorkflowMode, 
 function selectPreferredNames(skills: UserSkill[], names: string[], limit: number, fillWithRelevant = true): UserSkill[] {
   const selected: UserSkill[] = []
   for (const name of names) {
-    const skill = skills.find((item) => item.name.includes(name))
+    const skill = skills.find((item) => item.name === name || item.id === name)
     if (skill && !selected.some((item) => item.id === skill.id)) {
       selected.push(skill)
     }
@@ -157,7 +189,7 @@ function selectPreferredNames(skills: UserSkill[], names: string[], limit: numbe
 
   const fallback = skills
     .filter((skill) => isWritingSkill(skill))
-    .filter((skill) => !EXCLUDED_FROM_FALLBACK.some((name) => skill.name.includes(name)))
+    .filter((skill) => !EXCLUDED_FROM_FALLBACK.some((name) => skill.name === name))
     .sort((a, b) => (a.priority ?? 50) - (b.priority ?? 50))
 
   if (selected.length > 0) {

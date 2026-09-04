@@ -51,9 +51,53 @@ vi.mock("@/stores/book-analysis-store", () => ({
     selector ? selector(mockBookAnalysisState) : mockBookAnalysisState,
 }))
 
+const mockImportState = {
+  deletePublishedBook: mockDeletePublishedBook,
+  batches: [] as Array<{
+    version: 1
+    id: string
+    projectPath: string
+    taskIds: string[]
+    panelDismissedAt?: number | null
+    createdAt: number
+    updatedAt: number
+  }>,
+  tasks: [] as Array<{
+    version: 1
+    id: string
+    batchId: string
+    projectPath: string
+    originalPath: string
+    originalFileName: string
+    cachedSourcePath: string
+    sourceSha256: string | null
+    requestedTitle: string
+    finalTitle: string | null
+    bookId: string
+    status: string
+    completed: number
+    total: number
+    error: string | null
+    skipReason: string | null
+    createdAt: number
+    startedAt: number | null
+    completedAt: number | null
+    updatedAt: number
+  }>,
+  createBatch: vi.fn(),
+  continueTask: vi.fn(),
+  regenerateTask: vi.fn(),
+  cancelTask: vi.fn(),
+  cancelAllQueued: vi.fn(),
+  deleteFailedTask: vi.fn(),
+  renameCompletedTask: vi.fn(),
+  panelCollapsed: false,
+  setPanelCollapsed: vi.fn(),
+}
+
 vi.mock("@/stores/book-analysis-import-store", () => ({
   useBookAnalysisImportStore: (selector: (state: any) => unknown) =>
-    selector({ deletePublishedBook: mockDeletePublishedBook }),
+    selector(mockImportState),
 }))
 
 vi.mock("@/lib/toast", () => ({
@@ -91,6 +135,9 @@ beforeEach(async () => {
   vi.clearAllMocks()
   mockWikiState.project = { id: "p1", name: "Novel", path: "/proj" }
   mockBookAnalysisState.tasks = []
+  mockImportState.batches = []
+  mockImportState.tasks = []
+  mockImportState.panelCollapsed = false
   mockDeletePublishedBook.mockResolvedValue(undefined)
   await flushAsync(20)
 })

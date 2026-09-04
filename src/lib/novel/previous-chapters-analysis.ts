@@ -1,7 +1,11 @@
 import type { LlmConfig } from "@/stores/wiki-store"
 import { readFile } from "@/commands/fs"
 import { searchWiki } from "@/lib/search"
-import { computeContextBudget } from "@/lib/context-budget"
+import { computeContextBudget, planChapterRequestBudget } from "@/lib/context-budget"
+import {
+  getEffectiveMaxOutputTokens,
+  thinkingMinMaxTokens,
+} from "@/lib/llm-providers"
 
 /** 前情正文占分析模型窗口的比例；其余留给分析指令与模型输出。 */
 const PREVIOUS_BODY_WINDOW_FRAC = 0.5
@@ -19,13 +23,33 @@ function clampChapterBody(body: string, maxChars: number): string {
   return `${normalized.slice(0, head).trimEnd()}${marker}${tail > 0 ? normalized.slice(-tail).trimStart() : ""}`
 }
 
-export interface PreviousChapterAnalysis {
-  chapterNumber: number
-  summary: string
-  keyPoints: string[]
-  ending: string
-  characterStates: string[]
-  plotProgress: string
+/**
+ * 读取前 N 章正文（去 frontmatter），不做 LLM 分析。读取失败的章节跳过。
+ */
+export async function readPreviousChapterBodies(
+  projectPath: string,
+  currentChapterNumber: number,
+  analysisCount: number = 3,
+  signal?: AbortSignal,
+): Promise<Array<{ number: number; content: string }>> {
+  if (currentChapterNumber <= 1) return []
+
+  const previousChapters: Array<{ number: number; content: string }> = []
+  for (let i = Math.max(1, currentChapterNumber - analysisCount); i < currentChapterNumber; i++) {
+    if (signal?.aborted) throw new Error("已停止生成")
+    try {
+      const results = await searchWiki(projectPath, `chapter_number:${i}`)
+      if (results.length > 0) {
+        const content = await readFile(results[0].path)
+        const bodyStart = content.indexOf("---", 4)
+        const body = bodyStart >= 0 ? content.slice(bodyStart + 3).trim() : content
+        if (body) previousChapters.push({ number: i, content: body })
+      }
+    } catch {
+      // 忽略读取失败的章节
+    }
+  }
+  return previousChapters
 }
 
 /**
@@ -38,25 +62,12 @@ export async function analyzePreviousChapters(
   analysisCount: number = 3,
   signal?: AbortSignal,
 ): Promise<string> {
-  if (currentChapterNumber <= 1) return ""
-
-  const previousChapters: Array<{ number: number; content: string }> = []
-
-  // 读取前N章的完整内容
-  for (let i = Math.max(1, currentChapterNumber - analysisCount); i < currentChapterNumber; i++) {
-    if (signal?.aborted) throw new Error("已停止生成")
-    try {
-      const results = await searchWiki(projectPath, `chapter_number:${i}`)
-      if (results.length > 0) {
-        const content = await readFile(results[0].path)
-        const bodyStart = content.indexOf("---", 4)
-        const body = bodyStart >= 0 ? content.slice(bodyStart + 3).trim() : content
-        previousChapters.push({ number: i, content: body })
-      }
-    } catch {
-      // 忽略读取失败的章节
-    }
-  }
+  const previousChapters = await readPreviousChapterBodies(
+    projectPath,
+    currentChapterNumber,
+    analysisCount,
+    signal,
+  )
 
   if (previousChapters.length === 0) return ""
 
@@ -76,8 +87,14 @@ export async function analyzePreviousChapters(
   // 构建分析prompt
   const analysisPrompt = buildPreviousChaptersAnalysisPrompt(budgetedChapters, currentChapterNumber)
 
-  // 调用LLM分析
+  // 调用LLM分析：显式挂 analysis 比例预算，避免只靠内核默认 generation 比例。
   const { streamChat } = await import("@/lib/llm-client")
+  const analysisBudget = planChapterRequestBudget({
+    maxContextSize: llmConfig.maxContextSize,
+    stage: "analysis",
+    maxOutputTokens: getEffectiveMaxOutputTokens(llmConfig),
+    thinkingFloorTokens: thinkingMinMaxTokens(llmConfig.reasoning ?? { mode: "auto" }),
+  })
   let analysis = ""
 
   await streamChat(
@@ -89,6 +106,7 @@ export async function analyzePreviousChapters(
       onError: () => {},
     },
     signal,
+    { max_tokens: analysisBudget.outputTokens },
   )
 
   if (signal?.aborted) throw new Error("已停止生成")

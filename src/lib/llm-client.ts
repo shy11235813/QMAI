@@ -1,16 +1,49 @@
 import type { LlmConfig } from "@/stores/wiki-store"
 import { isAzureOpenAiEndpoint } from "@/lib/azure-openai"
-import { getProviderConfig, type RequestOverrides } from "./llm-providers"
+import {
+  getEffectiveMaxContextSize,
+  getEffectiveMaxOutputTokens,
+  getProviderConfig,
+  isTruncationFinishReason,
+  parseOpenAiSseError,
+  thinkingMinMaxTokens,
+  type RequestOverrides,
+} from "./llm-providers"
 import { getHttpFetch, isFetchNetworkError } from "./tauri-fetch"
 import { countReasoningCharsInLine, extractReasoningTextFromLine } from "./reasoning-detector"
+import {
+  formatReasoningReplayRiskForError,
+  isReasoningContentRequiredError,
+  logReasoningReplay,
+  summarizeReasoningReplayRisk,
+} from "./reasoning-replay-debug"
 import { resolveRuntimeLocalCliConfig } from "./local-cli-config"
 import { ensureCursorProxyRunning, withCursorProxyEndpoint } from "./cursor-cli-proxy"
-import { trimChatMessagesToBudget } from "./chat-request-budget"
+import {
+  estimateChatMessagesTokens,
+  estimateRequestScaffoldTokens,
+  trimChatMessagesToTokenBudget,
+} from "./chat-request-budget"
+import { RESPONSE_RESERVE_FRAC, planLlmRequestBudget } from "./context-budget"
 import { mergeLlmUsageSnapshot, type LlmUsage } from "./llm-usage"
+import {
+  hasUnreplayableToolAssistantReasoning,
+  isReasoningDisabled,
+  stripEmptyReasoningContent,
+  withReasoningDisabled,
+} from "./reasoning-retry"
 import { applyGlobalUserMemoryToMessages } from "./user-memory/request-integration"
+import type { UserMemoryDecision } from "./user-memory/decision-trace"
+import {
+  buildLlmRequestCacheTrace,
+  buildLlmRequestPrefixDescriptor,
+  type LlmRequestCacheTrace,
+  type LlmRequestTraceStatus,
+} from "./llm-request-trace"
+import { withWritingWakeLock } from "./writing-wake-lock"
 
 export type { ChatMessage, RequestOverrides } from "./llm-providers"
-export { isFetchNetworkError } from "./tauri-fetch"
+
 export type { LlmUsage } from "./llm-usage"
 
 export interface StreamCallbacks {
@@ -18,7 +51,13 @@ export interface StreamCallbacks {
   onReasoningToken?: (token: string) => void
   /** 工具调用流式 delta，用于累积 tool_calls */
   onToolCallDelta?: (delta: { index: number; id?: string; name?: string; arguments?: string }) => void
+  /** Provider reported finish reason for the current response. */
+  onFinishReason?: (reason: string) => void
   onUsage?: (usage: LlmUsage) => void
+  /** Sanitized request-level timing/cache trace; never contains prompt text or credentials. */
+  onRequestTrace?: (trace: LlmRequestCacheTrace) => void
+  /** Decision produced while preparing this request's messages (request-scoped). */
+  onUserMemoryDecision?: (decision: UserMemoryDecision | null) => void
   onDone: () => void
   onError: (error: Error) => void
 }
@@ -50,7 +89,25 @@ async function streamViaCodexCli(
 const NETWORK_RETRY_DELAYS_MS = [30_000, 60_000, 90_000, 120_000]
 export const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 30 * 60 * 1000
 
-export function shouldRetryWithBrowserFetch(errorDetail: string): boolean {
+/**
+ * Stable marker for token-limit truncation errors. Callers that want to
+ * tolerate truncation (keep the partial text and offer "继续") match on
+ * this prefix — see outline-chat-panel's isLengthTruncated check.
+ */
+export const OUTPUT_TRUNCATED_ERROR_MARKER = "输出被截断"
+
+function buildOutputTruncatedError(finishReason: string): Error {
+  return new Error(
+    `${OUTPUT_TRUNCATED_ERROR_MARKER}：模型已达到最大输出 token 上限（finish_reason=${finishReason}）。` +
+    `已生成的内容已保留，可输入"继续"让模型补全剩余部分，或提高最大输出 token 后重试。`,
+  )
+}
+
+export function isOutputTruncatedError(error: unknown): boolean {
+  return error instanceof Error && error.message.includes(OUTPUT_TRUNCATED_ERROR_MARKER)
+}
+
+function shouldRetryWithBrowserFetch(errorDetail: string): boolean {
   return /client not allowed/i.test(errorDetail) && /tauri-plugin-http/i.test(errorDetail)
 }
 
@@ -76,11 +133,13 @@ function waitForRetry(ms: number, signal?: AbortSignal): Promise<boolean> {
   })
 }
 
-function parseToolCallDeltaFromLine(line: string): { index: number; id?: string; name?: string; arguments?: string } | null {
+function parseToolCallDeltasFromLine(
+  line: string,
+): Array<{ index: number; id?: string; name?: string; arguments?: string }> {
   const trimmed = line.trim()
-  if (!trimmed.startsWith("data: ")) return null
+  if (!trimmed.startsWith("data: ")) return []
   const data = trimmed.slice(6).trim()
-  if (data === "[DONE]") return null
+  if (data === "[DONE]") return []
   try {
     const parsed = JSON.parse(data) as {
       choices?: Array<{
@@ -93,16 +152,19 @@ function parseToolCallDeltaFromLine(line: string): { index: number; id?: string;
         }
       }>
     }
-    const toolCall = parsed.choices?.[0]?.delta?.tool_calls?.[0]
-    if (toolCall === undefined) return null
-    return {
+    const toolCalls = parsed.choices?.[0]?.delta?.tool_calls ?? []
+    return toolCalls.map((toolCall) => ({
       index: toolCall.index ?? 0,
-      id: toolCall.id,
-      name: toolCall.function?.name,
-      arguments: toolCall.function?.arguments,
-    }
+      ...(toolCall.id !== undefined ? { id: toolCall.id } : {}),
+      ...(toolCall.function?.name !== undefined ? { name: toolCall.function.name } : {}),
+      ...(toolCall.function?.arguments !== undefined
+        ? { arguments: toolCall.function.arguments }
+        : {}),
+    }))
   } catch {
-    return null
+    // A malformed SSE line is not fatal: skip it and keep the stream alive.
+    // The only error reachable here is JSON.parse's SyntaxError.
+    return []
   }
 }
 
@@ -120,7 +182,49 @@ function inputLengthLimitMessage(limit: { inputLength: number; maxLength: number
   return `输入内容过长：本次请求约 ${limit.inputLength} 字符，接口最大允许 ${limit.maxLength} 字符。请减少历史上下文、缩短章节正文，或确认当前接口是否真的支持所选模型的上下文长度。`
 }
 
+/**
+ * Detect provider rejections of an oversized max_tokens / max_output_tokens
+ * request. Returns the highest value the model will accept when the error
+ * reports one; otherwise null.
+ */
+function parseMaxTokensLimit(errorDetail: string): number | null {
+  const patterns = [
+    /max[_ ]?(?:output[_ ]?)?tokens?\s*(?:of\s+|is\s+|=\s*)?([\d,]+)\s*(?:is\s+)?(?:too\s+(?:large|high)|exceeds|above|greater than)/i,
+    /(?:max[_ ]?(?:output[_ ]?)?tokens?|maximum\s+output)\s*(?:must be|should be|limited to|capped at|<=|≤)\s*([\d,]+)/i,
+    /(?:supports?|allows?|accepts?)\s+(?:at most|up to|a maximum of)\s*([\d,]+)\s*(?:output\s+)?tokens?/i,
+    /max[_ ]?(?:completion|output)[_ ]?tokens?\s*(?:cannot exceed|must not exceed|<=|≤)\s*([\d,]+)/i,
+    /(?:this model|model)\s+(?:has a )?(?:maximum|max)\s+(?:of\s+)?([\d,]+)\s*(?:output\s+)?tokens?/i,
+  ]
+  for (const pattern of patterns) {
+    const match = pattern.exec(errorDetail)
+    if (!match) continue
+    const value = Number(match[1]?.replace(/,/g, ""))
+    if (Number.isFinite(value) && value >= 512) return Math.floor(value)
+  }
+  return null
+}
+
+function isLocalCliProvider(provider: LlmConfig["provider"]): boolean {
+  return provider === "claude-code" || provider === "codex-cli" || provider === "cursor-cli"
+}
+
 export async function streamChat(
+  config: LlmConfig,
+  messages: import("./llm-providers").ChatMessage[],
+  callbacks: StreamCallbacks,
+  signal?: AbortSignal,
+  requestOverrides?: RequestOverrides,
+): Promise<void> {
+  return withWritingWakeLock(true, () => streamChatHeld(
+    config,
+    messages,
+    callbacks,
+    signal,
+    requestOverrides,
+  ))
+}
+
+async function streamChatHeld(
   config: LlmConfig,
   messages: import("./llm-providers").ChatMessage[],
   callbacks: StreamCallbacks,
@@ -136,30 +240,172 @@ export async function streamChat(
   requestOverrides?: RequestOverrides,
 ): Promise<void> {
   let runtimeConfig = await resolveRuntimeLocalCliConfig(config)
-  const preparedMessages = applyGlobalUserMemoryToMessages(messages, requestOverrides)
-  const configuredWindow = Number.isFinite(runtimeConfig.maxContextSize) && runtimeConfig.maxContextSize > 0
-    ? runtimeConfig.maxContextSize
-    : 204_800
-  const outputReserveChars = requestOverrides?.max_tokens
-    ? Math.max(0, requestOverrides.max_tokens * 4)
-    : Math.floor(configuredWindow * 0.15)
-  const requestInputBudget = Math.max(1, Math.min(
-    Math.floor(configuredWindow * 0.85),
-    configuredWindow - outputReserveChars,
-  ))
-  const budgetedMessages = trimChatMessagesToBudget(preparedMessages, requestInputBudget)
+  const { messages: preparedMessages, decision: userMemoryDecision } = applyGlobalUserMemoryToMessages(
+    messages,
+    requestOverrides,
+  )
+  callbacks.onUserMemoryDecision?.(userMemoryDecision)
+  const configuredWindow = getEffectiveMaxContextSize(runtimeConfig)
+  const toolScaffoldTokens = estimateRequestScaffoldTokens(requestOverrides?.tools)
+  const outputCap = getEffectiveMaxOutputTokens(runtimeConfig)
+  const thinkingFloorTokens = thinkingMinMaxTokens(runtimeConfig.reasoning ?? { mode: "auto" })
+  const runtimeBudget = planLlmRequestBudget({
+    maxContextSize: configuredWindow,
+    desiredOutputTokens: requestOverrides?.max_tokens
+      ?? Math.floor(configuredWindow * RESPONSE_RESERVE_FRAC),
+    scaffoldReserveTokens: toolScaffoldTokens,
+    minimumContextTokens: 64,
+    maxOutputTokensCap: outputCap,
+    thinkingFloorTokens,
+  })
+  let effectiveOutputTokens = runtimeBudget.outputTokens
+  // HTTP providers always receive the planned max_tokens so every vendor
+  // follows the same window-fraction rule. Local CLI transports have no
+  // equivalent flag and warn in DEV when the field is present.
+  const shouldSendMaxTokens = !isLocalCliProvider(runtimeConfig.provider)
+  let budgetedMessages: import("./llm-providers").ChatMessage[]
+  try {
+    budgetedMessages = trimChatMessagesToTokenBudget(
+      preparedMessages,
+      runtimeBudget.inputTokenBudget - toolScaffoldTokens,
+    )
+  } catch {
+    // Protected system/current-user content did not fit beside the desired output.
+    // Retry locally with the 512-token floor; no provider request is made on failure.
+    const minimumOutputTokens = 512
+    const maximumInputTokens = runtimeBudget.windowTokens
+      - toolScaffoldTokens
+      - minimumOutputTokens
+    budgetedMessages = trimChatMessagesToTokenBudget(
+      preparedMessages,
+      maximumInputTokens,
+    )
+    effectiveOutputTokens = Math.max(
+      minimumOutputTokens,
+      Math.min(
+        runtimeBudget.outputTokens,
+        runtimeBudget.windowTokens
+          - toolScaffoldTokens
+          - estimateChatMessagesTokens(budgetedMessages),
+      ),
+    )
+  }
+  let effectiveRequestOverrides: RequestOverrides = shouldSendMaxTokens
+    ? { ...requestOverrides, max_tokens: effectiveOutputTokens }
+    : (() => {
+      const { max_tokens: _ignored, ...rest } = requestOverrides ?? {}
+      return rest
+    })()
+  // thinking 开着却回传不了上一轮 tool-assistant 的思考时，空串/缺字段都会 400。
+  // 先关 thinking 再发，比带着 "" 去撞接口更干净。
+  if (
+    !isReasoningDisabled(runtimeConfig, effectiveRequestOverrides) &&
+    hasUnreplayableToolAssistantReasoning(budgetedMessages)
+  ) {
+    logReasoningReplay("request.disable_thinking_unreplayable", {
+      model: runtimeConfig.model,
+      ...summarizeReasoningReplayRisk(budgetedMessages),
+    })
+    effectiveRequestOverrides = withReasoningDisabled(effectiveRequestOverrides)
+    budgetedMessages = stripEmptyReasoningContent(budgetedMessages)
+  }
   const { onToken, onDone, onError } = callbacks
   const decoder = new TextDecoder()
+
+  let prefixDescriptor = await buildLlmRequestPrefixDescriptor(
+    runtimeConfig,
+    budgetedMessages,
+    effectiveRequestOverrides,
+  )
+  interface ActiveRequestTrace {
+    startedAt: number
+    firstResponseAt?: number
+    finished: boolean
+  }
+  const startRequestTrace = (): ActiveRequestTrace => ({
+    startedAt: Date.now(),
+    finished: false,
+  })
+  const markFirstResponse = (trace: ActiveRequestTrace | null | undefined) => {
+    if (trace && trace.firstResponseAt === undefined) trace.firstResponseAt = Date.now()
+  }
+  const finishRequestTrace = (
+    trace: ActiveRequestTrace | null | undefined,
+    status: LlmRequestTraceStatus,
+    usage?: LlmUsage,
+  ) => {
+    if (!trace || trace.finished) return
+    trace.finished = true
+    try {
+      callbacks.onRequestTrace?.(buildLlmRequestCacheTrace({
+        config: runtimeConfig,
+        ...prefixDescriptor,
+        startedAt: trace.startedAt,
+        finishedAt: Date.now(),
+        firstResponseAt: trace.firstResponseAt,
+        usage,
+        status,
+      }))
+    } catch (error) {
+      console.warn("LLM 请求追踪回调失败，忽略观测错误：", error)
+    }
+  }
+
+  const streamLocalWithTrace = async (
+    run: (localCallbacks: StreamCallbacks) => Promise<void>,
+  ): Promise<void> => {
+    const trace = startRequestTrace()
+    let usage: LlmUsage | undefined
+    const tracedCallbacks: StreamCallbacks = {
+      ...callbacks,
+      onToken: (token) => {
+        markFirstResponse(trace)
+        callbacks.onToken(token)
+      },
+      onReasoningToken: (token) => {
+        markFirstResponse(trace)
+        callbacks.onReasoningToken?.(token)
+      },
+      onToolCallDelta: (delta) => {
+        markFirstResponse(trace)
+        callbacks.onToolCallDelta?.(delta)
+      },
+      onUsage: (nextUsage) => {
+        usage = mergeLlmUsageSnapshot(usage, nextUsage)
+        callbacks.onUsage?.(nextUsage)
+      },
+      onDone: () => {
+        finishRequestTrace(trace, signal?.aborted ? "cancelled" : "success", usage)
+        callbacks.onDone()
+      },
+      onError: (error) => {
+        finishRequestTrace(trace, signal?.aborted ? "cancelled" : "error", usage)
+        callbacks.onError(error)
+      },
+    }
+    try {
+      await run(tracedCallbacks)
+    } catch (error) {
+      finishRequestTrace(
+        trace,
+        signal?.aborted ? "cancelled" : isFetchNetworkError(error) ? "network_error" : "error",
+        usage,
+      )
+      throw error
+    }
+  }
 
   // Claude Code CLI uses a subprocess transport (stdin/stdout), not
   // HTTP. Dispatch before getProviderConfig — that function throws for
   // this provider because it has no URL/headers.
   if (runtimeConfig.provider === "claude-code") {
-    return streamViaClaudeCodeCli(runtimeConfig, budgetedMessages, callbacks, signal, requestOverrides)
+    return streamLocalWithTrace((localCallbacks) =>
+      streamViaClaudeCodeCli(runtimeConfig, budgetedMessages, localCallbacks, signal, effectiveRequestOverrides))
   }
 
   if (runtimeConfig.provider === "codex-cli") {
-    return streamViaCodexCli(runtimeConfig, budgetedMessages, callbacks, signal, requestOverrides)
+    return streamLocalWithTrace((localCallbacks) =>
+      streamViaCodexCli(runtimeConfig, budgetedMessages, localCallbacks, signal, effectiveRequestOverrides))
   }
 
   if (runtimeConfig.provider === "cursor-cli") {
@@ -199,10 +445,41 @@ export async function streamChat(
   }
 
   try {
-    const buildRequestInit = (nextMessages: import("./llm-providers").ChatMessage[]): RequestInit => ({
+    let activeRequestTrace: ActiveRequestTrace | null = null
+    const tracedFetch = async (
+      fetcher: (url: string, init: RequestInit) => Promise<Response>,
+      url: string,
+      init: RequestInit,
+    ): Promise<Response> => {
+      const trace = startRequestTrace()
+      try {
+        const result = await fetcher(url, init)
+        if (result.ok) {
+          activeRequestTrace = trace
+        } else {
+          finishRequestTrace(trace, "error")
+        }
+        return result
+      } catch (error) {
+        finishRequestTrace(
+          trace,
+          signal?.aborted || (combinedSignal?.aborted && !timeoutFired)
+            ? "cancelled"
+            : isFetchNetworkError(error)
+              ? "network_error"
+              : "error",
+        )
+        throw error
+      }
+    }
+
+    const buildRequestInit = (
+      nextMessages: import("./llm-providers").ChatMessage[],
+      overrides: RequestOverrides = effectiveRequestOverrides,
+    ): RequestInit => ({
       method: "POST",
       headers: providerConfig.headers,
-      body: JSON.stringify(providerConfig.buildBody(nextMessages, requestOverrides)),
+      body: JSON.stringify(providerConfig.buildBody(nextMessages, overrides)),
       signal: combinedSignal,
     })
 
@@ -211,7 +488,7 @@ export async function streamChat(
       let attempt = 0
       while (true) {
         try {
-          return await httpFetch(providerConfig.url, requestInit)
+          return await tracedFetch(httpFetch, providerConfig.url, requestInit)
         } catch (err) {
           if (signal?.aborted || combinedSignal?.aborted) throw err
           if (!isFetchNetworkError(err)) throw err
@@ -229,6 +506,16 @@ export async function streamChat(
           if (!shouldContinue) throw err
         }
       }
+    }
+
+    const requestRisk = summarizeReasoningReplayRisk(budgetedMessages)
+    if (requestRisk.assistantWithTools > 0) {
+      logReasoningReplay("request.before_send", {
+        url: providerConfig.url,
+        model: runtimeConfig.model,
+        messageCount: budgetedMessages.length,
+        ...requestRisk,
+      })
     }
 
     let requestInit = buildRequestInit(budgetedMessages)
@@ -274,12 +561,46 @@ export async function streamChat(
       } catch {
         // ignore body read failure
       }
-      let inputLimitRetrySucceeded = false
+      if (isReasoningContentRequiredError(errorDetail)) {
+        const risk = summarizeReasoningReplayRisk(budgetedMessages)
+        logReasoningReplay("request.http_error_reasoning_content", {
+          url: providerConfig.url,
+          model: runtimeConfig.model,
+          status: response.status,
+          errorDetail,
+          ...risk,
+        })
+        // Surface probe in the toast/UI error — console.warn alone stays in WebView DevTools.
+        errorDetail += `\n${formatReasoningReplayRiskForError(risk)}`
+      }
+      let httpRetrySucceeded = false
       const inputLimit = parseInputLengthLimit(errorDetail)
       if (inputLimit) {
-        const retryRequestInit = buildRequestInit(
-          trimChatMessagesToBudget(budgetedMessages, Math.floor(inputLimit.maxLength * 0.85)),
+        const currentInputTokens = estimateChatMessagesTokens(budgetedMessages)
+        // The provider reports the overshoot in characters; we trim in tokens.
+        // Applying the ratio across units is a heuristic, not an exact
+        // conversion — it only has to land us under the limit, and the 0.85
+        // factor absorbs the imprecision.
+        const shrinkRatio = Math.min(1, inputLimit.maxLength / Math.max(1, inputLimit.inputLength))
+        const retryInputTokenBudget = Math.max(
+          1,
+          Math.floor(currentInputTokens * shrinkRatio * 0.85),
         )
+        let retryMessages: import("./llm-providers").ChatMessage[]
+        try {
+          retryMessages = trimChatMessagesToTokenBudget(budgetedMessages, retryInputTokenBudget)
+        } catch {
+          // Even the protected messages exceed the provider's limit; there is
+          // nothing left to shrink, so report the original limit.
+          onError(new Error(inputLengthLimitMessage(inputLimit)))
+          return
+        }
+        prefixDescriptor = await buildLlmRequestPrefixDescriptor(
+          runtimeConfig,
+          retryMessages,
+          effectiveRequestOverrides,
+        )
+        const retryRequestInit = buildRequestInit(retryMessages)
         if (retryRequestInit.body === requestInit.body) {
           onError(new Error(inputLengthLimitMessage(inputLimit)))
           return
@@ -292,7 +613,7 @@ export async function streamChat(
           return
         }
         if (response.ok) {
-          inputLimitRetrySucceeded = true
+          httpRetrySucceeded = true
         } else {
           let retryErrorDetail = `HTTP ${response.status}: ${response.statusText}`
           try {
@@ -305,8 +626,63 @@ export async function streamChat(
           return
         }
       }
+      const reportedMaxTokens = !httpRetrySucceeded ? parseMaxTokensLimit(errorDetail) : null
       if (
-        !inputLimitRetrySucceeded &&
+        reportedMaxTokens !== null
+        && typeof effectiveRequestOverrides.max_tokens === "number"
+        && reportedMaxTokens < effectiveRequestOverrides.max_tokens
+      ) {
+        effectiveOutputTokens = reportedMaxTokens
+        effectiveRequestOverrides = {
+          ...effectiveRequestOverrides,
+          max_tokens: reportedMaxTokens,
+        }
+        requestInit = buildRequestInit(budgetedMessages, effectiveRequestOverrides)
+        try {
+          response = await sendRequest(requestInit)
+        } catch (err) {
+          onError(err instanceof Error ? err : new Error(String(err)))
+          return
+        }
+        if (response.ok) {
+          httpRetrySucceeded = true
+        } else {
+          let retryErrorDetail = `HTTP ${response.status}: ${response.statusText}`
+          try {
+            const retryBody = await response.text()
+            if (retryBody) retryErrorDetail += ` — ${retryBody}`
+          } catch {
+            // ignore body read failure
+          }
+          onError(new Error(retryErrorDetail))
+          return
+        }
+      }
+      if (
+        !httpRetrySucceeded &&
+        isReasoningContentRequiredError(errorDetail) &&
+        !isReasoningDisabled(runtimeConfig, effectiveRequestOverrides)
+      ) {
+        effectiveRequestOverrides = withReasoningDisabled(effectiveRequestOverrides)
+        budgetedMessages = stripEmptyReasoningContent(budgetedMessages)
+        prefixDescriptor = await buildLlmRequestPrefixDescriptor(
+          runtimeConfig,
+          budgetedMessages,
+          effectiveRequestOverrides,
+        )
+        requestInit = buildRequestInit(budgetedMessages, effectiveRequestOverrides)
+        try {
+          response = await sendRequest(requestInit)
+        } catch (err) {
+          onError(err instanceof Error ? err : new Error(String(err)))
+          return
+        }
+        if (response.ok) {
+          httpRetrySucceeded = true
+        }
+      }
+      if (
+        !httpRetrySucceeded &&
         response.status === 404 &&
         (runtimeConfig.provider === "azure" ||
           (runtimeConfig.provider === "custom" && isAzureOpenAiEndpoint(runtimeConfig.customEndpoint)))
@@ -318,9 +694,13 @@ export async function streamChat(
         )
         return
       }
-      if (!inputLimitRetrySucceeded && shouldRetryWithBrowserFetch(errorDetail) && typeof globalThis.fetch === "function") {
+      if (!httpRetrySucceeded && shouldRetryWithBrowserFetch(errorDetail) && typeof globalThis.fetch === "function") {
         try {
-          response = await globalThis.fetch(providerConfig.url, requestInit)
+          response = await tracedFetch(
+            (url, init) => globalThis.fetch(url, init),
+            providerConfig.url,
+            requestInit,
+          )
         } catch (err) {
           onError(err instanceof Error ? err : new Error(String(err)))
           return
@@ -337,13 +717,14 @@ export async function streamChat(
           onError(new Error(retryErrorDetail))
           return
         }
-      } else if (!inputLimitRetrySucceeded) {
+      } else if (!httpRetrySucceeded) {
         onError(new Error(errorDetail))
         return
       }
     }
 
     if (!response.body) {
+      finishRequestTrace(activeRequestTrace, "error")
       onError(new Error("Response body is null"))
       return
     }
@@ -370,13 +751,25 @@ export async function streamChat(
     // detector.ts.
     let contentCharsEmitted = 0
     let reasoningCharsObserved = 0
+    let reasoningTokensForwarded = 0
+    let toolCallDeltaCount = 0
+    let finishReason: string | null = null
     const recordToken = (text: string) => {
       contentCharsEmitted += text.length
       onToken(text)
     }
+    const recordFinishReason = (line: string) => {
+      const reason = providerConfig.parseFinishReason(line)
+      if (reason) {
+        finishReason = reason
+        callbacks.onFinishReason?.(reason)
+      }
+    }
     const recordReasoning = (line: string) => {
       const reasoningParts = extractReasoningTextFromLine(line)
       for (const part of reasoningParts) {
+        if (part) markFirstResponse(activeRequestTrace)
+        reasoningTokensForwarded += part.length
         callbacks.onReasoningToken?.(part)
       }
     }
@@ -388,15 +781,28 @@ export async function streamChat(
         if (done) {
           if (lineBuffer.trim()) {
             const trimmed = lineBuffer.trim()
+            const sseError = parseOpenAiSseError(trimmed)
+            if (sseError) {
+              finishRequestTrace(activeRequestTrace, "error", streamUsage)
+              onError(new Error(sseError))
+              return
+            }
             recordUsage(trimmed)
-            const toolDelta = parseToolCallDeltaFromLine(trimmed)
-            if (toolDelta) {
+            recordFinishReason(trimmed)
+            // Always harvest reasoning first: some gateways emit
+            // reasoning_content and tool_calls on the same SSE line.
+            reasoningCharsObserved += countReasoningCharsInLine(trimmed)
+            recordReasoning(trimmed)
+            const toolDeltas = parseToolCallDeltasFromLine(trimmed)
+            for (const toolDelta of toolDeltas) {
+              markFirstResponse(activeRequestTrace)
+              toolCallDeltaCount += 1
               callbacks.onToolCallDelta?.(toolDelta)
-            } else {
-              reasoningCharsObserved += countReasoningCharsInLine(trimmed)
-              recordReasoning(trimmed)
-              const token = providerConfig.parseStream(trimmed)
-              if (token !== null) recordToken(token)
+            }
+            const token = providerConfig.parseStream(trimmed)
+            if (token !== null) {
+              if (token) markFirstResponse(activeRequestTrace)
+              recordToken(token)
             }
           }
           break
@@ -408,20 +814,43 @@ export async function streamChat(
         for (const line of lines) {
           const trimmed = line.trim()
           if (!trimmed) continue
-          recordUsage(trimmed)
-          const toolDelta = parseToolCallDeltaFromLine(trimmed)
-          if (toolDelta) {
-            callbacks.onToolCallDelta?.(toolDelta)
-            continue
+          const sseError = parseOpenAiSseError(trimmed)
+          if (sseError) {
+            finishRequestTrace(activeRequestTrace, "error", streamUsage)
+            onError(new Error(sseError))
+            return
           }
+          recordUsage(trimmed)
+          recordFinishReason(trimmed)
+          // Always harvest reasoning first: some gateways emit
+          // reasoning_content and tool_calls on the same SSE line.
           reasoningCharsObserved += countReasoningCharsInLine(trimmed)
           recordReasoning(trimmed)
+          const toolDeltas = parseToolCallDeltasFromLine(trimmed)
+          for (const toolDelta of toolDeltas) {
+            markFirstResponse(activeRequestTrace)
+            toolCallDeltaCount += 1
+            callbacks.onToolCallDelta?.(toolDelta)
+          }
           const token = providerConfig.parseStream(trimmed)
-          if (token !== null) recordToken(token)
+          if (token !== null) {
+            if (token) markFirstResponse(activeRequestTrace)
+            recordToken(token)
+          }
         }
       }
 
       if (streamUsage) callbacks.onUsage?.(streamUsage)
+
+      if (toolCallDeltaCount > 0 || reasoningCharsObserved > 0) {
+        logReasoningReplay("stream.collected", {
+          model: runtimeConfig.model,
+          contentCharsEmitted,
+          reasoningCharsObserved,
+          reasoningTokensForwarded,
+          toolCallDeltaCount,
+        })
+      }
 
       // Stream ended cleanly. If the model produced thinking tokens
       // but no actual answer, surface that as a clear diagnostic
@@ -432,8 +861,10 @@ export async function streamChat(
       const REASONING_DIAGNOSTIC_THRESHOLD = 200
       if (
         contentCharsEmitted === 0 &&
+        toolCallDeltaCount === 0 &&
         reasoningCharsObserved >= REASONING_DIAGNOSTIC_THRESHOLD
       ) {
+        finishRequestTrace(activeRequestTrace, "error", streamUsage)
         onError(
           new Error(
             `模型只输出了 ${reasoningCharsObserved.toLocaleString()} 字符的思考内容，但没有输出正文。` +
@@ -444,19 +875,34 @@ export async function streamChat(
         return
       }
 
+      // The provider explicitly told us the output was cut at the token
+      // limit. Surface it as a distinct, tolerable error so callers can
+      // keep the partial text and offer continuation, instead of parsing
+      // a silently half-finished response.
+      const finalFinishReason: string | null = finishReason
+      if (finalFinishReason && isTruncationFinishReason(finalFinishReason)) {
+        finishRequestTrace(activeRequestTrace, "error", streamUsage)
+        onError(buildOutputTruncatedError(finalFinishReason))
+        return
+      }
+
+      finishRequestTrace(activeRequestTrace, "success", streamUsage)
       onDone()
     } catch (err) {
       if (err instanceof Error && (err.name === "AbortError" || (signal?.aborted))) {
+        finishRequestTrace(activeRequestTrace, "cancelled", streamUsage)
         onDone()
         return
       }
       if (isFetchNetworkError(err)) {
+        finishRequestTrace(activeRequestTrace, "network_error", streamUsage)
         // Stream reader threw a network error mid-response (connection
         // dropped, server closed early, network blip). Same message
         // regardless of whether the webview is WebKit or Chromium.
         onError(new Error("流式响应读取中断，请检查网络、代理或接口稳定性后重试。"))
         return
       }
+      finishRequestTrace(activeRequestTrace, "error", streamUsage)
       onError(err instanceof Error ? err : new Error(String(err)))
     } finally {
       reader.releaseLock()

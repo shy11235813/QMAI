@@ -12,11 +12,9 @@ import { commonmark } from "@milkdown/kit/preset/commonmark";
 import { gfm } from "@milkdown/kit/preset/gfm";
 import { history } from "@milkdown/kit/plugin/history";
 import { listener, listenerCtx } from "@milkdown/kit/plugin/listener";
-import { math } from "@milkdown/plugin-math";
 import { nord } from "@milkdown/theme-nord";
 import { Milkdown, MilkdownProvider, useEditor } from "@milkdown/react";
 import "@milkdown/theme-nord/style.css";
-import "katex/dist/katex.min.css";
 import { Pencil, Eye } from "lucide-react";
 import { formatChapterWriting } from "@/lib/chapter-formatting";
 import { parseFrontmatter } from "@/lib/frontmatter";
@@ -42,6 +40,15 @@ import {
 interface WikiEditorInnerProps {
   content: string;
   onSave: (markdown: string) => void;
+}
+
+/** Prefer CSS `field-sizing: content` when available; otherwise JS scrollHeight. */
+export function supportsFieldSizingContent(): boolean {
+  return (
+    typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("field-sizing", "content")
+  );
 }
 
 interface WritingTextareaProps {
@@ -95,6 +102,7 @@ const WritingTextarea = forwardRef<WritingTextareaHandle, WritingTextareaProps>(
       () => findAllMatches(value, findQuery, { caseSensitive: false }),
       [value, findQuery],
     );
+    const cssAutoHeight = supportsFieldSizingContent();
 
     useImperativeHandle(
       ref,
@@ -152,6 +160,7 @@ const WritingTextarea = forwardRef<WritingTextareaHandle, WritingTextareaProps>(
 
     const resize = useMemo(
       () => () => {
+        if (cssAutoHeight) return;
         const el = textareaRef.current;
         if (!el) return;
         // 找到外层滚动容器，保存滚动位置防止跳动
@@ -177,14 +186,16 @@ const WritingTextarea = forwardRef<WritingTextareaHandle, WritingTextareaProps>(
           scrollContainer.scrollLeft = savedScrollLeft;
         }
       },
-      [],
+      [cssAutoHeight],
     );
 
     useEffect(() => {
+      if (cssAutoHeight) return;
       resize();
-    }, [value, resize]);
+    }, [value, resize, cssAutoHeight]);
 
     useEffect(() => {
+      if (cssAutoHeight) return;
       const el = textareaRef.current;
       if (!el) return;
       const resizeTarget = el.parentElement ?? el;
@@ -213,7 +224,7 @@ const WritingTextarea = forwardRef<WritingTextareaHandle, WritingTextareaProps>(
         if (frame !== null) cancelAnimationFrame(frame);
         observer.disconnect();
       };
-    }, [resize]);
+    }, [resize, cssAutoHeight]);
 
     const refreshSelection = useCallback(() => {
       const el = textareaRef.current;
@@ -520,6 +531,7 @@ const WritingTextarea = forwardRef<WritingTextareaHandle, WritingTextareaProps>(
               fontFamily: "inherit",
               minHeight: "100%",
               height: "auto",
+              ...(cssAutoHeight ? { fieldSizing: "content" as const } : {}),
             }}
             spellCheck={false}
           />
@@ -555,7 +567,6 @@ function WikiEditorInner({ content, onSave }: WikiEditorInnerProps) {
         })
         .use(commonmark)
         .use(gfm)
-        .use(math)
         .use(history)
         .use(listener),
     [],
@@ -581,13 +592,6 @@ export interface WikiEditorHandle {
   getCurrentMarkdown: () => string | null;
   getImmersiveScrollTop: () => number | null;
   setImmersiveScrollTop: (scrollTop: number) => void;
-}
-
-function wrapBareMathBlocks(text: string): string {
-  return text.replace(
-    /(?<!\$\$\s*)(\\begin\{[^}]+\}[\s\S]*?\\end\{[^}]+\})(?!\s*\$\$)/g,
-    (_match, block: string) => `$$\n${block}\n$$`,
-  );
 }
 
 export const WikiEditor = forwardRef<WikiEditorHandle, WikiEditorProps>(
@@ -628,8 +632,6 @@ export const WikiEditor = forwardRef<WikiEditorHandle, WikiEditorProps>(
       () => parseFrontmatter(content),
       [content],
     );
-
-    const processedBody = useMemo(() => wrapBareMathBlocks(body), [body]);
 
     const handleSave = useMemo(
       () => (markdown: string) => onSave(rawBlock + markdown),
@@ -735,7 +737,7 @@ export const WikiEditor = forwardRef<WikiEditorHandle, WikiEditorProps>(
               {!immersiveWriting && frontmatter && (
                 <FrontmatterPanel data={frontmatter} />
               )}
-              <WikiEditorInner content={processedBody} onSave={handleSave} />
+              <WikiEditorInner content={body} onSave={handleSave} />
             </div>
           </MilkdownProvider>
         )}

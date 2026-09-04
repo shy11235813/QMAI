@@ -1,7 +1,8 @@
 import type { AgentRunRecord, AgentStageTrace, AgentToolEvent } from "./types"
 import { activityEventFromToolEvent, applyAgentActivityEvent } from "./activity-trace"
+import { getWorkflowToolDescription, isWebResearchToolName } from "./workflow-trace"
 
-export type ToolCallRecord = AgentRunRecord["toolCalls"][number]
+type ToolCallRecord = AgentRunRecord["toolCalls"][number]
 type SettledToolCallStatus = "done" | "error" | "cancelled"
 
 export function applyAgentToolEvent(
@@ -69,7 +70,7 @@ export function settleRunningAgentToolCalls(
 }
 
 /** chapter_* 子步骤已在工具时间线展示，且细粒度阶段由 onActivityEvent 写入，避免双轨重复。 */
-export function shouldSkipToolActivityForStages(event: AgentToolEvent): boolean {
+function shouldSkipToolActivityForStages(event: AgentToolEvent): boolean {
   return Boolean(event.parentCallId) && event.name.startsWith("chapter_")
 }
 
@@ -78,6 +79,23 @@ export function activityEventFromAgentToolEvent(event: AgentToolEvent) {
 
   const activity = activityEventFromToolEvent(event)
   const titleFromParams = typeof event.params.title === "string" ? event.params.title : ""
+
+  if (isWebResearchToolName(event.name)) {
+    const status = event.type === "error" ? "error" as const : event.type === "call_started" ? "running" as const : "done" as const
+    return {
+      ...activity,
+      stageId: "external_search",
+      kind: event.type === "error" ? "error" as const : "web_search" as const,
+      title: getWorkflowToolDescription({
+        id: event.callId,
+        name: event.name,
+        params: event.params,
+        result: event.result,
+        status,
+        startedAt: event.timestamp,
+      }),
+    }
+  }
 
   if (event.name.startsWith("chapter_")) {
     return {
